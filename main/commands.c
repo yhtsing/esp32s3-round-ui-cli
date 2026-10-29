@@ -1,4 +1,4 @@
-#include <stdio.h>
+﻿#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
@@ -16,6 +16,7 @@
 #include "sdkconfig.h"
 
 #include "commands.h"
+#include "battery.h"
 
 static const char *TAG = "commands";
 
@@ -131,6 +132,29 @@ static int cmd_restart(int argc, char **argv)
     return 0;
 }
 
+static int cmd_bat(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: bat <vget>\r\n");
+        printf("  bat vget   Read the battery voltage\r\n");
+        return 1;
+    }
+
+    const char *sub = argv[1];
+    if (strcmp(sub, "vget") == 0) {
+        int mv = battery_read_voltage_mv();
+        if (mv < 0) {
+            printf("Failed to read battery voltage\r\n");
+            return 1;
+        }
+        printf("Battery voltage: %d mV (%d.%03d V)\r\n", mv, mv / 1000, mv % 1000);
+        return 0;
+    }
+
+    printf("Unknown bat subcommand '%s' (use vget)\r\n", sub);
+    return 1;
+}
+
 static int cmd_gpio(int argc, char **argv)
 {
     if (cli_parse(argc, argv) != 0) {
@@ -146,21 +170,31 @@ static int cmd_gpio(int argc, char **argv)
         return 1;
     }
 
-    gpio_config_t cfg = {
-        .pin_bit_mask = (1ULL << pin),
-        .mode = GPIO_MODE_INPUT_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&cfg);
-
     if (action != NULL && strcmp(action, "read") == 0) {
+        /* Do NOT reconfigure the pin: another module may already own it
+         * (e.g. configured as output=1). gpio_get_level() just samples the
+         * current input level, so leave the pin's mode/pull untouched. */
         printf("GPIO%d = %d\r\n", pin, gpio_get_level(pin));
     } else if (action != NULL && strcmp(action, "on") == 0) {
+        gpio_config_t cfg = {
+            .pin_bit_mask = (1ULL << pin),
+            .mode = GPIO_MODE_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        gpio_config(&cfg);
         gpio_set_level(pin, 1);
         printf("GPIO%d set to HIGH\r\n", pin);
     } else if (action != NULL && strcmp(action, "off") == 0) {
+        gpio_config_t cfg = {
+            .pin_bit_mask = (1ULL << pin),
+            .mode = GPIO_MODE_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        gpio_config(&cfg);
         gpio_set_level(pin, 0);
         printf("GPIO%d set to LOW\r\n", pin);
     } else {
@@ -362,6 +396,7 @@ const cli_cmd_desc_t g_cli_commands[] = {
     { "heap",     "Get the current overall heap summary",    cmd_heap,     NULL,      0 },
     { "tasklist", "List all running tasks and stack usage",  cmd_tasklist, NULL,      0 },
     { "restart",  "Software reset of the chip",              cmd_restart,  NULL,      0 },
+    { "bat",      "Battery: bat vget (read voltage)",        cmd_bat,      NULL,      0 },
     { "gpio",     "Read or write a GPIO pin",                cmd_gpio,     gpio_args, 2 },
     { "i2c",      "I2C master: scan | read <addr> <reg> <len> | write <addr> <reg> <val>", cmd_i2c, NULL, 0 },
 };
@@ -518,3 +553,4 @@ void register_commands(const cli_cmd_desc_t *commands, size_t count)
         s_runtime_count++;
     }
 }
+

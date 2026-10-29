@@ -1,0 +1,50 @@
+#include "esp_console.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
+
+#include "commands.h"
+#include "cli.h"
+
+#if (CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM || \
+     CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_USB_CDC)
+#define CLI_HAS_CONSOLE 1
+#else
+#define CLI_HAS_CONSOLE 0
+static const char *TAG = "cli";
+#endif
+
+void cli_task(void *arg)
+{
+#if !CLI_HAS_CONSOLE
+    ESP_LOGE(TAG, "No interactive console enabled in sdkconfig");
+    vTaskDelete(NULL);
+    return;
+#else
+    esp_console_repl_t *repl = NULL;
+    esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+    repl_config.prompt = "cli> ";
+
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    esp_console_dev_usb_serial_jtag_config_t dev_config =
+        ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_console_new_repl_usb_serial_jtag(&dev_config, &repl_config, &repl));
+#elif CONFIG_ESP_CONSOLE_USB_CDC
+    esp_console_dev_usb_cdc_config_t dev_config = ESP_CONSOLE_DEV_CDC_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_console_new_repl_usb_cdc(&dev_config, &repl_config, &repl));
+#else
+    esp_console_dev_uart_config_t dev_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_console_new_repl_uart(&dev_config, &repl_config, &repl));
+#endif
+
+    /* Register all commands from the g_cli_commands table. */
+    register_commands(g_cli_commands, g_cli_commands_count);
+
+    /* Start the REPL: its internal task begins reading commands. */
+    ESP_ERROR_CHECK(esp_console_start_repl(repl));
+
+    /* Setup done; the REPL runs in its own internal task. */
+    vTaskDelete(NULL);
+#endif
+}
