@@ -1,0 +1,12 @@
+# Console over the native USB-Serial-JTAG interface (VID:PID 303A:1001).
+# Use this when the board is connected through its USB-Serial-JTAG port.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set
+
+# Enable vTaskList() used by the 'tasklist' command
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS=y
+
+
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
