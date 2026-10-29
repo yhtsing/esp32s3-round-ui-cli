@@ -10,6 +10,7 @@
  */
 typedef enum {
     CLI_ARG_INT,      /**< required positional integer,  e.g. <pin>   */
+    CLI_ARG_OPT_INT,  /**< optional positional integer,  e.g. [speed] */
     CLI_ARG_STR,      /**< required positional string,   e.g. <name>  */
     CLI_ARG_OPT_STR,  /**< optional positional string,   e.g. [mode]  */
     CLI_ARG_LIT,      /**< optional literal flag option, e.g. --force */
@@ -82,3 +83,6 @@ const char *cli_arg_str(int idx);
 
 /** Match count of the idx-th literal/flag argument (0 or 1). */
 int cli_arg_lit(int idx);
+
+/** Whether the idx-th argument was supplied on the command line. */
+int cli_arg_present(int idx);

@@ -9,6 +9,7 @@
 #include "esp_chip_info.h"
 #include "esp_log.h"
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "argtable3/argtable3.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -26,6 +27,13 @@ static const char *TAG = "commands";
 #else
 #define CONSOLE_TARGET_STR "unknown"
 #endif
+
+/* Default I2C master settings (override with the "i2c_init" command). */
+#define I2C_DEFAULT_PORT     0
+#define I2C_DEFAULT_SDA      11
+#define I2C_DEFAULT_SCL      10
+#define I2C_DEFAULT_SPEED    100000
+#define I2C_XFER_TIMEOUT_MS  1000
 
 /* ------------------------------------------------------------------ */
 /* Runtime binding between a descriptor and its argtable3 table.       */
@@ -163,6 +171,182 @@ static int cmd_gpio(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
+/* I2C master helpers                                                  */
+/* ------------------------------------------------------------------ */
+static i2c_master_bus_handle_t s_i2c_bus;
+
+static int ensure_i2c_bus(void)
+{
+    if (s_i2c_bus != NULL) {
+        return 0;
+    }
+    i2c_master_bus_config_t cfg = {
+        .i2c_port = I2C_DEFAULT_PORT,
+        .sda_io_num = I2C_DEFAULT_SDA,
+        .scl_io_num = I2C_DEFAULT_SCL,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    esp_err_t err = i2c_new_master_bus(&cfg, &s_i2c_bus);
+    if (err != ESP_OK) {
+        printf("i2c bus init failed: %s\r\n", esp_err_to_name(err));
+        s_i2c_bus = NULL;
+        return -1;
+    }
+    printf("I2C bus ready: port=%d SDA=%d SCL=%d\r\n",
+           I2C_DEFAULT_PORT, I2C_DEFAULT_SDA, I2C_DEFAULT_SCL);
+    return 0;
+}
+
+/* Add a temporary device handle for the given 7-bit address. */
+static i2c_master_dev_handle_t i2c_add_dev(uint16_t addr, uint32_t speed_hz)
+{
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = speed_hz,
+    };
+    i2c_master_dev_handle_t dev = NULL;
+    if (i2c_master_bus_add_device(s_i2c_bus, &dev_cfg, &dev) != ESP_OK) {
+        return NULL;
+    }
+    return dev;
+}
+
+/* i2c scan */
+static int i2c_do_scan(void)
+{
+    if (ensure_i2c_bus() != 0) {
+        return 1;
+    }
+
+    printf("Scanning I2C bus 0x08..0x77 ...\r\n");
+    int found = 0;
+    for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+        if (i2c_master_probe(s_i2c_bus, addr, I2C_XFER_TIMEOUT_MS) == ESP_OK) {
+            printf("  found device at 0x%02X\r\n", addr);
+            found++;
+        }
+    }
+    printf("%d device(s) found\r\n", found);
+    return 0;
+}
+
+/* i2c read <addr> <reg> <len> */
+static int i2c_do_read(int addr, int reg, int len)
+{
+    if (len <= 0 || len > 256) {
+        printf("Invalid length: %d (1..256)\r\n", len);
+        return 1;
+    }
+    if (ensure_i2c_bus() != 0) {
+        return 1;
+    }
+
+    i2c_master_dev_handle_t dev = i2c_add_dev((uint16_t)addr, I2C_DEFAULT_SPEED);
+    if (dev == NULL) {
+        printf("Failed to add device 0x%02X\r\n", addr);
+        return 1;
+    }
+
+    uint8_t buf[256];
+    uint8_t reg8 = (uint8_t)reg;
+    esp_err_t err = i2c_master_transmit_receive(dev, &reg8, 1, buf, len, I2C_XFER_TIMEOUT_MS);
+
+    if (err != ESP_OK) {
+        printf("i2c read failed: %s\r\n", esp_err_to_name(err));
+        i2c_master_bus_rm_device(dev);
+        return 1;
+    }
+
+    printf("Read %d byte(s) from 0x%02X reg 0x%02X:", len, addr, reg);
+    for (int i = 0; i < len; i++) {
+        printf(" %02X", buf[i]);
+    }
+    printf("\r\n");
+    i2c_master_bus_rm_device(dev);
+    return 0;
+}
+
+/* i2c write <addr> <reg> <val>  (reg/val: decimal or 0x hex) */
+static int i2c_do_write(int addr, int reg, int val)
+{
+    if (ensure_i2c_bus() != 0) {
+        return 1;
+    }
+
+    i2c_master_dev_handle_t dev = i2c_add_dev((uint16_t)addr, I2C_DEFAULT_SPEED);
+    if (dev == NULL) {
+        printf("Failed to add device 0x%02X\r\n", addr);
+        return 1;
+    }
+
+    uint8_t buf[2] = { (uint8_t)reg, (uint8_t)val };
+    esp_err_t err = i2c_master_transmit(dev, buf, sizeof(buf), I2C_XFER_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        printf("i2c write failed: %s\r\n", esp_err_to_name(err));
+        i2c_master_bus_rm_device(dev);
+        return 1;
+    }
+
+    printf("Wrote 0x%02X to 0x%02X reg 0x%02X\r\n", (uint8_t)val, addr, (uint8_t)reg);
+    i2c_master_bus_rm_device(dev);
+    return 0;
+}
+
+/*
+ * i2c <scan|read|write> ...
+ *   i2c scan
+ *   i2c read  <addr> <reg> <len>
+ *   i2c write <addr> <reg> <val>
+ *
+ * Arguments are parsed directly from argv; addr/reg/val/len accept decimal
+ * or 0x-prefixed hexadecimal.
+ */
+static int cmd_i2c(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: i2c <scan|read|write> ...\r\n");
+        printf("  i2c scan\r\n");
+        printf("  i2c read  <addr> <reg> <len>\r\n");
+        printf("  i2c write <addr> <reg> <val>\r\n");
+        return 1;
+    }
+
+    const char *sub = argv[1];
+
+    if (strcmp(sub, "scan") == 0) {
+        return i2c_do_scan();
+    }
+
+    if (strcmp(sub, "read") == 0) {
+        if (argc < 5) {
+            printf("Usage: i2c read <addr> <reg> <len>\r\n");
+            return 1;
+        }
+        int addr = (int)strtol(argv[2], NULL, 0);
+        int reg = (int)strtol(argv[3], NULL, 0);
+        int len = (int)strtol(argv[4], NULL, 0);
+        return i2c_do_read(addr, reg, len);
+    }
+
+    if (strcmp(sub, "write") == 0) {
+        if (argc < 5) {
+            printf("Usage: i2c write <addr> <reg> <val>\r\n");
+            return 1;
+        }
+        int addr = (int)strtol(argv[2], NULL, 0);
+        int reg = (int)strtol(argv[3], NULL, 0);
+        int val = (int)strtol(argv[4], NULL, 0);
+        return i2c_do_write(addr, reg, val);
+    }
+
+    printf("Unknown i2c subcommand '%s' (use scan|read|write)\r\n", sub);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* Command table: this single array describes every registered command.*/
 /* For each entry: command name, help text, handler, argument count    */
 /* and the type/name/help of every argument.                           */
@@ -179,6 +363,7 @@ const cli_cmd_desc_t g_cli_commands[] = {
     { "tasklist", "List all running tasks and stack usage",  cmd_tasklist, NULL,      0 },
     { "restart",  "Software reset of the chip",              cmd_restart,  NULL,      0 },
     { "gpio",     "Read or write a GPIO pin",                cmd_gpio,     gpio_args, 2 },
+    { "i2c",      "I2C master: scan | read <addr> <reg> <len> | write <addr> <reg> <val>", cmd_i2c, NULL, 0 },
 };
 
 const size_t g_cli_commands_count = sizeof(g_cli_commands) / sizeof(g_cli_commands[0]);
@@ -191,6 +376,8 @@ static struct arg_hdr *make_arg(const cli_arg_desc_t *a)
     switch (a->type) {
     case CLI_ARG_INT:
         return (struct arg_hdr *)arg_int1(NULL, NULL, a->name, a->help);
+    case CLI_ARG_OPT_INT:
+        return (struct arg_hdr *)arg_int0(NULL, NULL, a->name, a->help);
     case CLI_ARG_STR:
         return (struct arg_hdr *)arg_str1(NULL, NULL, a->name, a->help);
     case CLI_ARG_OPT_STR:
@@ -278,6 +465,17 @@ int cli_arg_lit(int idx)
     }
     struct arg_lit *a = (struct arg_lit *)s_current->argtable[idx];
     return a->count;
+}
+
+int cli_arg_present(int idx)
+{
+    if (s_current == NULL || idx < 0 || idx >= s_current->desc->nargs) {
+        return 0;
+    }
+    /* struct arg_lit/arg_int/arg_str all start with arg_hdr followed by an
+     * int "count" at the same offset, so casting gives the match count. */
+    struct arg_lit *a = (struct arg_lit *)s_current->argtable[idx];
+    return a->count > 0;
 }
 
 /* ------------------------------------------------------------------ */
