@@ -8,6 +8,7 @@
 #include "cli.h"
 #include "battery.h"
 #include "pcf85063.h"
+#include "qmi8658.h"
 
 static const char *TAG = "app";
 
@@ -33,6 +34,8 @@ static const app_task_desc_t g_tasks[] = {
       .priority = BAT_TASK_PRIORITY, .arg = NULL },
     { .entry = pcf85063_task, .name = "rtc", .stack_size = PCF85063_TASK_STACK_SIZE,
       .priority = PCF85063_TASK_PRIORITY, .arg = NULL },
+    { .entry = qmi8658_task, .name = "imu", .stack_size = QMI8658_TASK_STACK_SIZE,
+      .priority = QMI8658_TASK_PRIORITY, .arg = NULL },
 };
 
 void app_main(void)
