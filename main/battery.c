@@ -1,3 +1,6 @@
+#include <stdio.h>
+#include <string.h>
+
 #include "esp_log.h"
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
@@ -6,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "commands.h"
 #include "battery.h"
 
 static const char *TAG = "battery";
@@ -164,4 +168,40 @@ void battery_task(void *arg)
     }
 
     vTaskDelete(NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* bat <vget> command                                                  */
+/* ------------------------------------------------------------------ */
+static int cmd_bat(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: bat <vget>\r\n");
+        printf("  bat vget   Read the battery voltage\r\n");
+        return 1;
+    }
+
+    const char *sub = argv[1];
+    if (strcmp(sub, "vget") == 0) {
+        int mv = battery_read_voltage_mv();
+        if (mv < 0) {
+            printf("Failed to read battery voltage\r\n");
+            return 1;
+        }
+        printf("Battery voltage: %d mV (%d.%03d V)\r\n", mv, mv / 1000, mv % 1000);
+        return 0;
+    }
+
+    printf("Unknown bat subcommand '%s' (use vget)\r\n", sub);
+    return 1;
+}
+
+static const cli_cmd_desc_t battery_commands[] = {
+    { "bat", "Battery: bat vget (read voltage)", cmd_bat, NULL, 0 },
+};
+
+void battery_register_commands(void)
+{
+    cli_register_commands(battery_commands,
+                          sizeof(battery_commands) / sizeof(battery_commands[0]));
 }

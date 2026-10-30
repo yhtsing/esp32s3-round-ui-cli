@@ -39,17 +39,15 @@ typedef struct {
     uint8_t nargs;              /**< number of entries in args */
 } cli_cmd_desc_t;
 
-/** The global command table. */
-extern const cli_cmd_desc_t g_cli_commands[];
-/** Number of entries in g_cli_commands. */
-extern const size_t g_cli_commands_count;
-
 /**
- * @brief Register every command described by the given table.
+ * @brief Append every command described by the given table to the CLI.
  *
  * For each entry an argtable3 table is built from the argument descriptors,
  * the command is registered with esp_console_cmd_register() and bound so the
  * handler can retrieve its parsed arguments.
+ *
+ * Several tables (one per module) may be registered one after another; each
+ * call appends to the set of known commands.
  *
  * Must be called after the console REPL environment has been created
  * (esp_console_new_repl_xxx() calls esp_console_init() internally) and
@@ -58,7 +56,13 @@ extern const size_t g_cli_commands_count;
  * @param commands  command table to register
  * @param count     number of entries in the table
  */
-void register_commands(const cli_cmd_desc_t *commands, size_t count);
+void cli_register_commands(const cli_cmd_desc_t *commands, size_t count);
+
+/**
+ * @brief Register the built-in system commands defined in commands.c
+ *        (version, free, heap, tasklist, restart, gpio).
+ */
+void cli_register_system_commands(void);
 
 /* -------------------------------------------------------------------------
  * Helpers used by command handlers.

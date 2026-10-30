@@ -20,3 +20,9 @@
  * @return bus handle, or NULL on failure.
  */
 i2c_master_bus_handle_t i2c_bus_get(void);
+
+/**
+ * @brief Register the "i2c" CLI command (scan/read/write).
+ *        Call after the console REPL environment has been created.
+ */
+void i2c_register_commands(void);

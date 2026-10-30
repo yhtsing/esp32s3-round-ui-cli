@@ -9,8 +9,9 @@
  * @brief CLI task entry: brings up the console REPL and runs it.
  *
  * Creates the console REPL environment (which initializes esp_console and
- * registers the built-in 'help' command), registers all commands from the
- * g_cli_commands table, then starts the REPL. The REPL loop itself runs in the
- * console component's own internal task, so this setup task deletes itself.
+ * registers the built-in 'help' command), registers the system commands and
+ * every module's command table, then starts the REPL. The REPL loop itself
+ * runs in the console component's own internal task, so this setup task
+ * deletes itself.
  */
 void cli_task(void *arg);

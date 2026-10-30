@@ -1,3 +1,5 @@
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -6,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "commands.h"
 #include "i2c_bus.h"
 #include "pcf85063.h"
 
@@ -247,4 +250,106 @@ void pcf85063_task(void *arg)
             ESP_LOGW(TAG, "INT fired but no alarm flag set");
         }
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* rtc <get|set|alarm|clear> command                                   */
+/* ------------------------------------------------------------------ */
+static int cmd_rtc(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: rtc <get|set|alarm|clear> ...\r\n");
+        printf("  rtc get\r\n");
+        printf("  rtc set <YYYY-MM-DD> <HH:MM:SS> [weekday 0-6]\r\n");
+        printf("  rtc alarm <HH:MM:SS>\r\n");
+        printf("  rtc clear\r\n");
+        return 1;
+    }
+
+    const char *sub = argv[1];
+
+    if (strcmp(sub, "get") == 0) {
+        pcf85063_time_t t;
+        if (pcf85063_get_time(&t) != ESP_OK) {
+            printf("RTC read failed\r\n");
+            return 1;
+        }
+        printf("RTC: %04u-%02u-%02u %02u:%02u:%02u weekday=%u running=%d\r\n",
+               t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday,
+               pcf85063_is_running());
+        return 0;
+    }
+
+    if (strcmp(sub, "set") == 0) {
+        if (argc < 4) {
+            printf("Usage: rtc set <YYYY-MM-DD> <HH:MM:SS> [weekday 0-6]\r\n");
+            return 1;
+        }
+        pcf85063_time_t t = {0};
+        int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+        if (sscanf(argv[2], "%d-%d-%d", &y, &mo, &d) != 3 ||
+            sscanf(argv[3], "%d:%d:%d", &h, &mi, &s) != 3) {
+            printf("Invalid date/time format\r\n");
+            return 1;
+        }
+        t.year = (uint16_t)y;
+        t.month = (uint8_t)mo;
+        t.day = (uint8_t)d;
+        t.hour = (uint8_t)h;
+        t.minute = (uint8_t)mi;
+        t.second = (uint8_t)s;
+        t.weekday = (argc >= 5) ? (uint8_t)strtol(argv[4], NULL, 0) : 0;
+        if (pcf85063_set_time(&t) != ESP_OK) {
+            printf("RTC set failed\r\n");
+            return 1;
+        }
+        printf("RTC time set: %04u-%02u-%02u %02u:%02u:%02u\r\n",
+               t.year, t.month, t.day, t.hour, t.minute, t.second);
+        return 0;
+    }
+
+    if (strcmp(sub, "alarm") == 0) {
+        if (argc < 3) {
+            printf("Usage: rtc alarm <HH:MM:SS>\r\n");
+            return 1;
+        }
+        pcf85063_time_t t = { .hour = 0xFF, .minute = 0xFF, .second = 0xFF,
+                              .day = 0xFF, .weekday = 0xFF };
+        int h = 0, mi = 0, s = 0;
+        if (sscanf(argv[2], "%d:%d:%d", &h, &mi, &s) != 3) {
+            printf("Invalid alarm time format\r\n");
+            return 1;
+        }
+        t.hour = (uint8_t)h;
+        t.minute = (uint8_t)mi;
+        t.second = (uint8_t)s;
+        if (pcf85063_set_alarm(&t) != ESP_OK) {
+            printf("RTC alarm set failed\r\n");
+            return 1;
+        }
+        printf("RTC alarm set for %02d:%02d:%02d\r\n", h, mi, s);
+        return 0;
+    }
+
+    if (strcmp(sub, "clear") == 0) {
+        if (pcf85063_clear_alarm() != ESP_OK) {
+            printf("RTC clear failed\r\n");
+            return 1;
+        }
+        printf("RTC alarm flag cleared\r\n");
+        return 0;
+    }
+
+    printf("Unknown rtc subcommand '%s' (use get|set|alarm|clear)\r\n", sub);
+    return 1;
+}
+
+static const cli_cmd_desc_t rtc_commands[] = {
+    { "rtc", "RTC: get | set <YYYY-MM-DD> <HH:MM:SS> [wd] | alarm <HH:MM:SS> | clear",
+      cmd_rtc, NULL, 0 },
+};
+
+void pcf85063_register_commands(void)
+{
+    cli_register_commands(rtc_commands, sizeof(rtc_commands) / sizeof(rtc_commands[0]));
 }

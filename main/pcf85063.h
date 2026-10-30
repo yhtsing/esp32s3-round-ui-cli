@@ -95,3 +95,9 @@ void pcf85063_task(void *arg);
 #define PCF85063_TASK_STACK_SIZE  4096
 /** Priority for the RTC task. */
 #define PCF85063_TASK_PRIORITY    2
+
+/**
+ * @brief Register the "rtc" CLI command (get/set/alarm/clear).
+ *        Call after the console REPL environment has been created.
+ */
+void pcf85063_register_commands(void);

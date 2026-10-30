@@ -53,3 +53,9 @@ void battery_task(void *arg);
  * @return battery voltage in mV, or -1 on error.
  */
 int battery_read_voltage_mv(void);
+
+/**
+ * @brief Register the "bat" CLI command (vget).
+ *        Call after the console REPL environment has been created.
+ */
+void battery_register_commands(void);

@@ -9,16 +9,12 @@
 #include "esp_chip_info.h"
 #include "esp_log.h"
 #include "driver/gpio.h"
-#include "driver/i2c_master.h"
 #include "argtable3/argtable3.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 
 #include "commands.h"
-#include "battery.h"
-#include "i2c_bus.h"
-#include "pcf85063.h"
 
 static const char *TAG = "commands";
 
@@ -30,10 +26,6 @@ static const char *TAG = "commands";
 #else
 #define CONSOLE_TARGET_STR "unknown"
 #endif
-
-/* I2C master defaults now live in i2c_bus.h (shared with the RTC driver). */
-#define I2C_XFER_TIMEOUT_MS  I2C_BUS_TIMEOUT_MS
-#define I2C_DEFAULT_SPEED    I2C_BUS_DEFAULT_SPEED
 
 /* ------------------------------------------------------------------ */
 /* Runtime binding between a descriptor and its argtable3 table.       */
@@ -131,119 +123,6 @@ static int cmd_restart(int argc, char **argv)
     return 0;
 }
 
-static int cmd_bat(int argc, char **argv)
-{
-    if (argc < 2) {
-        printf("Usage: bat <vget>\r\n");
-        printf("  bat vget   Read the battery voltage\r\n");
-        return 1;
-    }
-
-    const char *sub = argv[1];
-    if (strcmp(sub, "vget") == 0) {
-        int mv = battery_read_voltage_mv();
-        if (mv < 0) {
-            printf("Failed to read battery voltage\r\n");
-            return 1;
-        }
-        printf("Battery voltage: %d mV (%d.%03d V)\r\n", mv, mv / 1000, mv % 1000);
-        return 0;
-    }
-
-    printf("Unknown bat subcommand '%s' (use vget)\r\n", sub);
-    return 1;
-}
-
-/* rtc <get|set|alarm|clear> ... */
-static int cmd_rtc(int argc, char **argv)
-{
-    if (argc < 2) {
-        printf("Usage: rtc <get|set|alarm|clear> ...\r\n");
-        printf("  rtc get\r\n");
-        printf("  rtc set <YYYY-MM-DD> <HH:MM:SS> [weekday 0-6]\r\n");
-        printf("  rtc alarm <HH:MM:SS>   (0xFF/-- wildcard a field)\r\n");
-        printf("  rtc clear              (clear alarm flag & interrupt)\r\n");
-        return 1;
-    }
-
-    const char *sub = argv[1];
-
-    if (strcmp(sub, "get") == 0) {
-        pcf85063_time_t t;
-        if (pcf85063_get_time(&t) != ESP_OK) {
-            printf("RTC read failed\r\n");
-            return 1;
-        }
-        printf("RTC: %04u-%02u-%02u %02u:%02u:%02u weekday=%u running=%d\r\n",
-               t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday,
-               pcf85063_is_running());
-        return 0;
-    }
-
-    if (strcmp(sub, "set") == 0) {
-        if (argc < 4) {
-            printf("Usage: rtc set <YYYY-MM-DD> <HH:MM:SS> [weekday 0-6]\r\n");
-            return 1;
-        }
-        pcf85063_time_t t = {0};
-        int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
-        if (sscanf(argv[2], "%d-%d-%d", &y, &mo, &d) != 3 ||
-            sscanf(argv[3], "%d:%d:%d", &h, &mi, &s) != 3) {
-            printf("Invalid date/time format\r\n");
-            return 1;
-        }
-        t.year = (uint16_t)y;
-        t.month = (uint8_t)mo;
-        t.day = (uint8_t)d;
-        t.hour = (uint8_t)h;
-        t.minute = (uint8_t)mi;
-        t.second = (uint8_t)s;
-        t.weekday = (argc >= 5) ? (uint8_t)strtol(argv[4], NULL, 0) : 0;
-        if (pcf85063_set_time(&t) != ESP_OK) {
-            printf("RTC set failed\r\n");
-            return 1;
-        }
-        printf("RTC time set: %04u-%02u-%02u %02u:%02u:%02u\r\n",
-               t.year, t.month, t.day, t.hour, t.minute, t.second);
-        return 0;
-    }
-
-    if (strcmp(sub, "alarm") == 0) {
-        if (argc < 3) {
-            printf("Usage: rtc alarm <HH:MM:SS>\r\n");
-            return 1;
-        }
-        pcf85063_time_t t = { .hour = 0xFF, .minute = 0xFF, .second = 0xFF,
-                              .day = 0xFF, .weekday = 0xFF };
-        int h = 0, mi = 0, s = 0;
-        if (sscanf(argv[2], "%d:%d:%d", &h, &mi, &s) != 3) {
-            printf("Invalid alarm time format\r\n");
-            return 1;
-        }
-        t.hour = (uint8_t)h;
-        t.minute = (uint8_t)mi;
-        t.second = (uint8_t)s;
-        if (pcf85063_set_alarm(&t) != ESP_OK) {
-            printf("RTC alarm set failed\r\n");
-            return 1;
-        }
-        printf("RTC alarm set for %02d:%02d:%02d\r\n", h, mi, s);
-        return 0;
-    }
-
-    if (strcmp(sub, "clear") == 0) {
-        if (pcf85063_clear_alarm() != ESP_OK) {
-            printf("RTC clear failed\r\n");
-            return 1;
-        }
-        printf("RTC alarm flag cleared\r\n");
-        return 0;
-    }
-
-    printf("Unknown rtc subcommand '%s' (use get|set|alarm|clear)\r\n", sub);
-    return 1;
-}
-
 static int cmd_gpio(int argc, char **argv)
 {
     if (cli_parse(argc, argv) != 0) {
@@ -294,193 +173,28 @@ static int cmd_gpio(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
-/* I2C master helpers (share the single bus from i2c_bus.c)            */
-/* ------------------------------------------------------------------ */
-static i2c_master_bus_handle_t s_i2c_bus;
-
-static int ensure_i2c_bus(void)
-{
-    if (s_i2c_bus != NULL) {
-        return 0;
-    }
-    s_i2c_bus = i2c_bus_get();
-    if (s_i2c_bus == NULL) {
-        printf("i2c bus init failed\r\n");
-        return -1;
-    }
-    return 0;
-}
-
-/* Add a temporary device handle for the given 7-bit address. */
-static i2c_master_dev_handle_t i2c_add_dev(uint16_t addr, uint32_t speed_hz)
-{
-    i2c_device_config_t dev_cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = addr,
-        .scl_speed_hz = speed_hz,
-    };
-    i2c_master_dev_handle_t dev = NULL;
-    if (i2c_master_bus_add_device(s_i2c_bus, &dev_cfg, &dev) != ESP_OK) {
-        return NULL;
-    }
-    return dev;
-}
-
-/* i2c scan */
-static int i2c_do_scan(void)
-{
-    if (ensure_i2c_bus() != 0) {
-        return 1;
-    }
-
-    printf("Scanning I2C bus 0x08..0x77 ...\r\n");
-    int found = 0;
-    for (uint8_t addr = 0x08; addr < 0x78; addr++) {
-        if (i2c_master_probe(s_i2c_bus, addr, I2C_XFER_TIMEOUT_MS) == ESP_OK) {
-            printf("  found device at 0x%02X\r\n", addr);
-            found++;
-        }
-    }
-    printf("%d device(s) found\r\n", found);
-    return 0;
-}
-
-/* i2c read <addr> <reg> <len> */
-static int i2c_do_read(int addr, int reg, int len)
-{
-    if (len <= 0 || len > 256) {
-        printf("Invalid length: %d (1..256)\r\n", len);
-        return 1;
-    }
-    if (ensure_i2c_bus() != 0) {
-        return 1;
-    }
-
-    i2c_master_dev_handle_t dev = i2c_add_dev((uint16_t)addr, I2C_DEFAULT_SPEED);
-    if (dev == NULL) {
-        printf("Failed to add device 0x%02X\r\n", addr);
-        return 1;
-    }
-
-    uint8_t buf[256];
-    uint8_t reg8 = (uint8_t)reg;
-    esp_err_t err = i2c_master_transmit_receive(dev, &reg8, 1, buf, len, I2C_XFER_TIMEOUT_MS);
-
-    if (err != ESP_OK) {
-        printf("i2c read failed: %s\r\n", esp_err_to_name(err));
-        i2c_master_bus_rm_device(dev);
-        return 1;
-    }
-
-    printf("Read %d byte(s) from 0x%02X reg 0x%02X:", len, addr, reg);
-    for (int i = 0; i < len; i++) {
-        printf(" %02X", buf[i]);
-    }
-    printf("\r\n");
-    i2c_master_bus_rm_device(dev);
-    return 0;
-}
-
-/* i2c write <addr> <reg> <val>  (reg/val: decimal or 0x hex) */
-static int i2c_do_write(int addr, int reg, int val)
-{
-    if (ensure_i2c_bus() != 0) {
-        return 1;
-    }
-
-    i2c_master_dev_handle_t dev = i2c_add_dev((uint16_t)addr, I2C_DEFAULT_SPEED);
-    if (dev == NULL) {
-        printf("Failed to add device 0x%02X\r\n", addr);
-        return 1;
-    }
-
-    uint8_t buf[2] = { (uint8_t)reg, (uint8_t)val };
-    esp_err_t err = i2c_master_transmit(dev, buf, sizeof(buf), I2C_XFER_TIMEOUT_MS);
-    if (err != ESP_OK) {
-        printf("i2c write failed: %s\r\n", esp_err_to_name(err));
-        i2c_master_bus_rm_device(dev);
-        return 1;
-    }
-
-    printf("Wrote 0x%02X to 0x%02X reg 0x%02X\r\n", (uint8_t)val, addr, (uint8_t)reg);
-    i2c_master_bus_rm_device(dev);
-    return 0;
-}
-
-/*
- * i2c <scan|read|write> ...
- *   i2c scan
- *   i2c read  <addr> <reg> <len>
- *   i2c write <addr> <reg> <val>
- *
- * Arguments are parsed directly from argv; addr/reg/val/len accept decimal
- * or 0x-prefixed hexadecimal.
- */
-static int cmd_i2c(int argc, char **argv)
-{
-    if (argc < 2) {
-        printf("Usage: i2c <scan|read|write> ...\r\n");
-        printf("  i2c scan\r\n");
-        printf("  i2c read  <addr> <reg> <len>\r\n");
-        printf("  i2c write <addr> <reg> <val>\r\n");
-        return 1;
-    }
-
-    const char *sub = argv[1];
-
-    if (strcmp(sub, "scan") == 0) {
-        return i2c_do_scan();
-    }
-
-    if (strcmp(sub, "read") == 0) {
-        if (argc < 5) {
-            printf("Usage: i2c read <addr> <reg> <len>\r\n");
-            return 1;
-        }
-        int addr = (int)strtol(argv[2], NULL, 0);
-        int reg = (int)strtol(argv[3], NULL, 0);
-        int len = (int)strtol(argv[4], NULL, 0);
-        return i2c_do_read(addr, reg, len);
-    }
-
-    if (strcmp(sub, "write") == 0) {
-        if (argc < 5) {
-            printf("Usage: i2c write <addr> <reg> <val>\r\n");
-            return 1;
-        }
-        int addr = (int)strtol(argv[2], NULL, 0);
-        int reg = (int)strtol(argv[3], NULL, 0);
-        int val = (int)strtol(argv[4], NULL, 0);
-        return i2c_do_write(addr, reg, val);
-    }
-
-    printf("Unknown i2c subcommand '%s' (use scan|read|write)\r\n", sub);
-    return 1;
-}
-
-/* ------------------------------------------------------------------ */
-/* Command table: this single array describes every registered command.*/
-/* For each entry: command name, help text, handler, argument count    */
-/* and the type/name/help of every argument.                           */
+/* Command table: built-in system commands.                            */
+/* Module commands (bat/rtc/i2c, ...) live in their own module files.  */
 /* ------------------------------------------------------------------ */
 static const cli_arg_desc_t gpio_args[] = {
     { CLI_ARG_STR, "<on|off|read>", "Action: set HIGH, set LOW, or read level" }, // first argument
     { CLI_ARG_INT, "<pin>",         "GPIO number to control" }, // second argument
 };
 
-const cli_cmd_desc_t g_cli_commands[] = {
+static const cli_cmd_desc_t s_sys_commands[] = {
     { "version",  "Print chip and IDF version info",         cmd_version,  NULL,      0 },
     { "free",     "Get the current internal free heap size", cmd_free,     NULL,      0 },
     { "heap",     "Get the current overall heap summary",    cmd_heap,     NULL,      0 },
     { "tasklist", "List all running tasks and stack usage",  cmd_tasklist, NULL,      0 },
     { "restart",  "Software reset of the chip",              cmd_restart,  NULL,      0 },
-    { "bat",      "Battery: bat vget (read voltage)",        cmd_bat,      NULL,      0 },
-    { "rtc",      "RTC: get | set <YYYY-MM-DD> <HH:MM:SS> [wd] | alarm <HH:MM:SS> | clear", cmd_rtc, NULL, 0 },
     { "gpio",     "Read or write a GPIO pin",                cmd_gpio,     gpio_args, 2 },
-    { "i2c",      "I2C master: scan | read <addr> <reg> <len> | write <addr> <reg> <val>", cmd_i2c, NULL, 0 },
 };
 
-const size_t g_cli_commands_count = sizeof(g_cli_commands) / sizeof(g_cli_commands[0]);
+void cli_register_system_commands(void)
+{
+    cli_register_commands(s_sys_commands,
+                          sizeof(s_sys_commands) / sizeof(s_sys_commands[0]));
+}
 
 /* ------------------------------------------------------------------ */
 /* argtable construction from descriptors                              */
@@ -595,14 +309,12 @@ int cli_arg_present(int idx)
 /* ------------------------------------------------------------------ */
 /* Registration                                                        */
 /* ------------------------------------------------------------------ */
-void register_commands(const cli_cmd_desc_t *commands, size_t count)
+void cli_register_commands(const cli_cmd_desc_t *commands, size_t count)
 {
-    s_runtime_count = 0;
-
-    if (count > CLI_MAX_CMDS) {
+    if (count > CLI_MAX_CMDS - s_runtime_count) {
         ESP_LOGE(TAG, "too many commands (%u > %d), truncating",
-                 (unsigned)count, CLI_MAX_CMDS);
-        count = CLI_MAX_CMDS;
+                 (unsigned)(s_runtime_count + count), CLI_MAX_CMDS);
+        count = CLI_MAX_CMDS - s_runtime_count;
     }
 
     for (size_t i = 0; i < count; i++) {
