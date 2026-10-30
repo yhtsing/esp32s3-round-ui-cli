@@ -17,6 +17,8 @@
 
 #include "commands.h"
 #include "battery.h"
+#include "i2c_bus.h"
+#include "pcf85063.h"
 
 static const char *TAG = "commands";
 
@@ -29,12 +31,9 @@ static const char *TAG = "commands";
 #define CONSOLE_TARGET_STR "unknown"
 #endif
 
-/* Default I2C master settings (override with the "i2c_init" command). */
-#define I2C_DEFAULT_PORT     0
-#define I2C_DEFAULT_SDA      11
-#define I2C_DEFAULT_SCL      10
-#define I2C_DEFAULT_SPEED    100000
-#define I2C_XFER_TIMEOUT_MS  1000
+/* I2C master defaults now live in i2c_bus.h (shared with the RTC driver). */
+#define I2C_XFER_TIMEOUT_MS  I2C_BUS_TIMEOUT_MS
+#define I2C_DEFAULT_SPEED    I2C_BUS_DEFAULT_SPEED
 
 /* ------------------------------------------------------------------ */
 /* Runtime binding between a descriptor and its argtable3 table.       */
@@ -155,6 +154,96 @@ static int cmd_bat(int argc, char **argv)
     return 1;
 }
 
+/* rtc <get|set|alarm|clear> ... */
+static int cmd_rtc(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: rtc <get|set|alarm|clear> ...\r\n");
+        printf("  rtc get\r\n");
+        printf("  rtc set <YYYY-MM-DD> <HH:MM:SS> [weekday 0-6]\r\n");
+        printf("  rtc alarm <HH:MM:SS>   (0xFF/-- wildcard a field)\r\n");
+        printf("  rtc clear              (clear alarm flag & interrupt)\r\n");
+        return 1;
+    }
+
+    const char *sub = argv[1];
+
+    if (strcmp(sub, "get") == 0) {
+        pcf85063_time_t t;
+        if (pcf85063_get_time(&t) != ESP_OK) {
+            printf("RTC read failed\r\n");
+            return 1;
+        }
+        printf("RTC: %04u-%02u-%02u %02u:%02u:%02u weekday=%u running=%d\r\n",
+               t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday,
+               pcf85063_is_running());
+        return 0;
+    }
+
+    if (strcmp(sub, "set") == 0) {
+        if (argc < 4) {
+            printf("Usage: rtc set <YYYY-MM-DD> <HH:MM:SS> [weekday 0-6]\r\n");
+            return 1;
+        }
+        pcf85063_time_t t = {0};
+        int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+        if (sscanf(argv[2], "%d-%d-%d", &y, &mo, &d) != 3 ||
+            sscanf(argv[3], "%d:%d:%d", &h, &mi, &s) != 3) {
+            printf("Invalid date/time format\r\n");
+            return 1;
+        }
+        t.year = (uint16_t)y;
+        t.month = (uint8_t)mo;
+        t.day = (uint8_t)d;
+        t.hour = (uint8_t)h;
+        t.minute = (uint8_t)mi;
+        t.second = (uint8_t)s;
+        t.weekday = (argc >= 5) ? (uint8_t)strtol(argv[4], NULL, 0) : 0;
+        if (pcf85063_set_time(&t) != ESP_OK) {
+            printf("RTC set failed\r\n");
+            return 1;
+        }
+        printf("RTC time set: %04u-%02u-%02u %02u:%02u:%02u\r\n",
+               t.year, t.month, t.day, t.hour, t.minute, t.second);
+        return 0;
+    }
+
+    if (strcmp(sub, "alarm") == 0) {
+        if (argc < 3) {
+            printf("Usage: rtc alarm <HH:MM:SS>\r\n");
+            return 1;
+        }
+        pcf85063_time_t t = { .hour = 0xFF, .minute = 0xFF, .second = 0xFF,
+                              .day = 0xFF, .weekday = 0xFF };
+        int h = 0, mi = 0, s = 0;
+        if (sscanf(argv[2], "%d:%d:%d", &h, &mi, &s) != 3) {
+            printf("Invalid alarm time format\r\n");
+            return 1;
+        }
+        t.hour = (uint8_t)h;
+        t.minute = (uint8_t)mi;
+        t.second = (uint8_t)s;
+        if (pcf85063_set_alarm(&t) != ESP_OK) {
+            printf("RTC alarm set failed\r\n");
+            return 1;
+        }
+        printf("RTC alarm set for %02d:%02d:%02d\r\n", h, mi, s);
+        return 0;
+    }
+
+    if (strcmp(sub, "clear") == 0) {
+        if (pcf85063_clear_alarm() != ESP_OK) {
+            printf("RTC clear failed\r\n");
+            return 1;
+        }
+        printf("RTC alarm flag cleared\r\n");
+        return 0;
+    }
+
+    printf("Unknown rtc subcommand '%s' (use get|set|alarm|clear)\r\n", sub);
+    return 1;
+}
+
 static int cmd_gpio(int argc, char **argv)
 {
     if (cli_parse(argc, argv) != 0) {
@@ -205,7 +294,7 @@ static int cmd_gpio(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
-/* I2C master helpers                                                  */
+/* I2C master helpers (share the single bus from i2c_bus.c)            */
 /* ------------------------------------------------------------------ */
 static i2c_master_bus_handle_t s_i2c_bus;
 
@@ -214,22 +303,11 @@ static int ensure_i2c_bus(void)
     if (s_i2c_bus != NULL) {
         return 0;
     }
-    i2c_master_bus_config_t cfg = {
-        .i2c_port = I2C_DEFAULT_PORT,
-        .sda_io_num = I2C_DEFAULT_SDA,
-        .scl_io_num = I2C_DEFAULT_SCL,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,
-    };
-    esp_err_t err = i2c_new_master_bus(&cfg, &s_i2c_bus);
-    if (err != ESP_OK) {
-        printf("i2c bus init failed: %s\r\n", esp_err_to_name(err));
-        s_i2c_bus = NULL;
+    s_i2c_bus = i2c_bus_get();
+    if (s_i2c_bus == NULL) {
+        printf("i2c bus init failed\r\n");
         return -1;
     }
-    printf("I2C bus ready: port=%d SDA=%d SCL=%d\r\n",
-           I2C_DEFAULT_PORT, I2C_DEFAULT_SDA, I2C_DEFAULT_SCL);
     return 0;
 }
 
@@ -397,6 +475,7 @@ const cli_cmd_desc_t g_cli_commands[] = {
     { "tasklist", "List all running tasks and stack usage",  cmd_tasklist, NULL,      0 },
     { "restart",  "Software reset of the chip",              cmd_restart,  NULL,      0 },
     { "bat",      "Battery: bat vget (read voltage)",        cmd_bat,      NULL,      0 },
+    { "rtc",      "RTC: get | set <YYYY-MM-DD> <HH:MM:SS> [wd] | alarm <HH:MM:SS> | clear", cmd_rtc, NULL, 0 },
     { "gpio",     "Read or write a GPIO pin",                cmd_gpio,     gpio_args, 2 },
     { "i2c",      "I2C master: scan | read <addr> <reg> <len> | write <addr> <reg> <val>", cmd_i2c, NULL, 0 },
 };
