@@ -12,6 +12,7 @@
 #include "tca9554.h"
 #include "qmi8658.h"
 #include "dmic.h"
+#include "sd_card.h"
 
 #if (CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM || \
      CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_USB_CDC)
@@ -52,6 +53,7 @@ void cli_task(void *arg)
     tca9554_register_commands();
     qmi8658_register_commands();
     dmic_register_commands();
+    sd_register_commands();
 
     /* Start the REPL: its internal task begins reading commands. */
     ESP_ERROR_CHECK(esp_console_start_repl(repl));

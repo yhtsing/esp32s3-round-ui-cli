@@ -9,6 +9,7 @@
 #include "battery.h"
 #include "pcf85063.h"
 #include "qmi8658.h"
+#include "sd_card.h"
 
 static const char *TAG = "app";
 
@@ -36,6 +37,8 @@ static const app_task_desc_t g_tasks[] = {
       .priority = PCF85063_TASK_PRIORITY, .arg = NULL },
     { .entry = qmi8658_task, .name = "imu", .stack_size = QMI8658_TASK_STACK_SIZE,
       .priority = QMI8658_TASK_PRIORITY, .arg = NULL },
+    { .entry = sd_task, .name = "sd", .stack_size = SD_TASK_STACK_SIZE,
+      .priority = SD_TASK_PRIORITY, .arg = NULL },
 };
 
 void app_main(void)
