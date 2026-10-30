@@ -1,3 +1,3 @@
-idf_component_register(SRCS "main.c" "commands.c" "battery.c" "cli.c" "i2c_bus.c" "pcf85063.c"
+idf_component_register(SRCS "main.c" "commands.c" "battery.c" "cli.c" "i2c_bus.c" "pcf85063.c" "tca9554.c"
                        INCLUDE_DIRS "."
                        REQUIRES console driver esp_adc)

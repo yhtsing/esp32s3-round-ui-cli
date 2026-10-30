@@ -9,6 +9,7 @@
 #include "i2c_bus.h"
 #include "pcf85063.h"
 #include "battery.h"
+#include "tca9554.h"
 
 #if (CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM || \
      CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_USB_CDC)
@@ -46,6 +47,7 @@ void cli_task(void *arg)
     i2c_register_commands();
     pcf85063_register_commands();
     battery_register_commands();
+    tca9554_register_commands();
 
     /* Start the REPL: its internal task begins reading commands. */
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
