@@ -525,9 +525,17 @@ void qmi8658_task(void *arg)
     ESP_LOGI(TAG, "  activity detection on INT1=P%d INT2=P%d (via TCA9554)",
              QMI8658_INT1_TCA_PIN, QMI8658_INT2_TCA_PIN);
 
+    /* STATUS1 event bits are latched and may stay set for many polls, so we
+     * only report the rising edge of each bit (plus a tap cooldown) instead of
+     * logging on every poll. */
+    uint8_t last_s1 = 0;
+    uint32_t last_tap_ms = 0;
+    TickType_t now_ticks = xTaskGetTickCount();
+
     while (1) {
         /* Nothing to do when interrupts are off or sensors are powered down. */
         if (!s_int_enabled || !s_sensor_on) {
+            last_s1 = 0;
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
@@ -536,36 +544,47 @@ void qmi8658_task(void *arg)
         tca9554_get_level(QMI8658_INT1_TCA_PIN, &lvl1);
         tca9554_get_level(QMI8658_INT2_TCA_PIN, &lvl2);
 
-        /* INT lines are active-low: only act while at least one is asserted. */
-        if (lvl1 == false || lvl2 == false) {
-            uint8_t sint = 0, s1 = 0;
-            if (qmi8658_read_status(&sint, &s1) == ESP_OK && s1 != 0) {
-                ESP_LOGI(TAG, "activity event: STATUS1=0x%02X", s1);
-                if (s1 & QMI8658_EVT_TAP) {
-                    uint8_t tap = 0;
-                    if (qmi8658_read_tap_status(&tap) == ESP_OK) {
-                        uint8_t type = tap & QMI8658_TAP_TYPE_MASK;
-                        ESP_LOGI(TAG, "  tap: %s",
-                                 type == QMI8658_TAP_TYPE_DOUBLE ? "double" :
-                                 type == QMI8658_TAP_TYPE_SINGLE ? "single" : "?");
-                    } else {
-                        ESP_LOGI(TAG, "  tap");
-                    }
+        uint8_t sint = 0, s1 = 0;
+        if (qmi8658_read_status(&sint, &s1) != ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        uint8_t rising = s1 & (uint8_t)~last_s1;  /* bits newly set since last poll */
+
+        if (rising & QMI8658_EVT_TAP) {
+            uint8_t tap = 0;
+            uint8_t type = 0;
+            if (qmi8658_read_tap_status(&tap) == ESP_OK) {
+                type = tap & QMI8658_TAP_TYPE_MASK;
+            }
+            now_ticks = xTaskGetTickCount();
+            bool cooldown = (now_ticks - last_tap_ms) < pdMS_TO_TICKS(500);
+            if (!cooldown) {
+                if (type == QMI8658_TAP_TYPE_DOUBLE) {
+                    ESP_LOGI(TAG, "tap: double");
+                } else if (type == QMI8658_TAP_TYPE_SINGLE) {
+                    ESP_LOGI(TAG, "tap: single");
+                } else {
+                    ESP_LOGI(TAG, "tap detected");
                 }
-                if (s1 & QMI8658_EVT_WOM) {
-                    ESP_LOGI(TAG, "  wake-on-motion");
-                }
-                if (s1 & QMI8658_EVT_ANYMOT) {
-                    ESP_LOGI(TAG, "  any-motion");
-                }
-                if (s1 & QMI8658_EVT_NOMOT) {
-                    ESP_LOGI(TAG, "  no-motion");
-                }
-                if (s1 & QMI8658_EVT_SIGMOT) {
-                    ESP_LOGI(TAG, "  significant-motion");
-                }
+                last_tap_ms = now_ticks;
             }
         }
+        if (rising & QMI8658_EVT_WOM) {
+            ESP_LOGI(TAG, "wake-on-motion");
+        }
+        if (rising & QMI8658_EVT_ANYMOT) {
+            ESP_LOGI(TAG, "any-motion");
+        }
+        if (rising & QMI8658_EVT_NOMOT) {
+            ESP_LOGI(TAG, "no-motion");
+        }
+        if (rising & QMI8658_EVT_SIGMOT) {
+            ESP_LOGI(TAG, "significant-motion");
+        }
+
+        last_s1 = s1;
 
         vTaskDelay(pdMS_TO_TICKS(20));
     }
