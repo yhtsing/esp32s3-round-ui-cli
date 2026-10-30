@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 
 #include "commands.h"
+#include "sd_card.h"
 #include "dmic.h"
 
 static const char *TAG = "dmic";
@@ -109,7 +110,78 @@ esp_err_t dmic_read(int16_t *buf, size_t samples, size_t *bytes_read, uint32_t t
 }
 
 /* ------------------------------------------------------------------ */
-/* mic <init|deinit|read|level> test command                           */
+/* WAV recording helper                                                */
+/* ------------------------------------------------------------------ */
+static void write_le16(FILE *f, uint16_t v)
+{
+    fputc(v & 0xFF, f);
+    fputc((v >> 8) & 0xFF, f);
+}
+
+static void write_le32(FILE *f, uint32_t v)
+{
+    fputc(v & 0xFF, f);
+    fputc((v >> 8) & 0xFF, f);
+    fputc((v >> 16) & 0xFF, f);
+    fputc((v >> 24) & 0xFF, f);
+}
+
+/* Write a 16-bit mono PCM WAV header. */
+static void write_wav_header(FILE *f, uint32_t sample_rate, uint32_t data_bytes)
+{
+    uint32_t byte_rate = sample_rate * 2; /* mono, 16-bit */
+    fwrite("RIFF", 1, 4, f);
+    write_le32(f, 36 + data_bytes);
+    fwrite("WAVE", 1, 4, f);
+    fwrite("fmt ", 1, 4, f);
+    write_le32(f, 16);           /* PCM chunk size */
+    write_le16(f, 1);            /* audio format: PCM */
+    write_le16(f, 1);            /* channels: mono */
+    write_le32(f, sample_rate);
+    write_le32(f, byte_rate);
+    write_le16(f, 2);            /* block align */
+    write_le16(f, 16);           /* bits per sample */
+    fwrite("data", 1, 4, f);
+    write_le32(f, data_bytes);
+}
+
+/* Record `seconds` of audio to a WAV file, streaming to avoid RAM limits. */
+static int mic_record(const char *path, int seconds)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) {
+        printf("mic: cannot open %s for writing\r\n", path);
+        return -1;
+    }
+
+    /* Placeholder header; fixed up after recording. */
+    write_wav_header(f, DMIC_SAMPLE_RATE, 0);
+
+    int16_t buf[256];
+    int remaining = seconds * DMIC_SAMPLE_RATE; /* samples left */
+    uint32_t written = 0;
+
+    while (remaining > 0) {
+        int chunk = remaining < 256 ? remaining : 256;
+        if (dmic_read(buf, chunk, NULL, 1000) != ESP_OK) {
+            break;
+        }
+        size_t n = fwrite(buf, sizeof(int16_t), chunk, f);
+        written += (uint32_t)(n * sizeof(int16_t));
+        remaining -= chunk;
+    }
+
+    /* Fix up RIFF/data sizes. */
+    fseek(f, 4, SEEK_SET);
+    write_le32(f, 36 + written);
+    fseek(f, 40, SEEK_SET);
+    write_le32(f, written);
+    fclose(f);
+    return (int)written;
+}
+
+/* ------------------------------------------------------------------ */
+/* mic <init|deinit|read|level|rec> test command                       */
 /* ------------------------------------------------------------------ */
 static int cmd_mic(int argc, char **argv)
 {
@@ -119,6 +191,7 @@ static int cmd_mic(int argc, char **argv)
         printf("  mic deinit   release the I2S microphone\r\n");
         printf("  mic level    read ~1s and print peak/RMS level\r\n");
         printf("  mic read     read 256 samples and print a few values\r\n");
+        printf("  mic rec <path> [sec]  record a WAV to SD (default 5s)\r\n");
         return 1;
     }
 
@@ -193,12 +266,53 @@ static int cmd_mic(int argc, char **argv)
         return 0;
     }
 
-    printf("Unknown mic subcommand '%s' (use init|deinit|read|level)\r\n", sub);
+    if (strcmp(sub, "rec") == 0) {
+        if (argc < 3) {
+            printf("Usage: mic rec <path> [seconds]\r\n");
+            printf("  e.g. mic rec /sdcard/rec.wav 5\r\n");
+            return 1;
+        }
+        const char *path = argv[2];
+        int seconds = (argc >= 4) ? atoi(argv[3]) : 5;
+        if (seconds <= 0 || seconds > 600) {
+            printf("mic: invalid duration %d (1..600 s)\r\n", seconds);
+            return 1;
+        }
+
+        /* SD card must be present and mounted before recording. */
+        if (!sd_card_present()) {
+            printf("mic: no SD card inserted (insert a card first)\r\n");
+            return 1;
+        }
+        if (!sd_is_mounted() && sd_init() != ESP_OK) {
+            printf("mic: failed to mount SD card\r\n");
+            return 1;
+        }
+
+        if (dmic_init() != ESP_OK) {
+            printf("mic: init failed\r\n");
+            return 1;
+        }
+
+        printf("mic: recording %d s to %s ...\r\n", seconds, path);
+        int bytes = mic_record(path, seconds);
+        dmic_deinit();  /* stop the I2S clocks after recording */
+
+        if (bytes < 0) {
+            printf("mic: recording failed\r\n");
+            return 1;
+        }
+        printf("mic: saved %d bytes (%d s) to %s\r\n",
+               bytes, (int)(bytes / (DMIC_SAMPLE_RATE * 2)), path);
+        return 0;
+    }
+
+    printf("Unknown mic subcommand '%s' (use init|deinit|read|level|rec)\r\n", sub);
     return 1;
 }
 
 static const cli_cmd_desc_t dmic_commands[] = {
-    { "mic", "I2S digital mic: init|deinit|read|level", cmd_mic, NULL, 0 },
+    { "mic", "I2S digital mic: init|deinit|read|level|rec <path> [sec]", cmd_mic, NULL, 0 },
 };
 
 void dmic_register_commands(void)
