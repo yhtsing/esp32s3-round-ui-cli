@@ -1,0 +1,616 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "driver/ledc.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_vendor.h"
+#include "driver/i2c_master.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "esp_lcd_spd2010.h"
+
+#include "commands.h"
+#include "i2c_bus.h"
+#include "tca9554.h"
+#include "spd2010.h"
+
+static const char *TAG = "spd2010";
+
+static esp_lcd_panel_handle_t s_panel;
+static bool s_ready;
+static uint8_t s_bl = 70;
+
+/* Touch helpers (defined later). */
+static void tp_reset(void);
+static esp_err_t tp_read_version(void);
+
+/* ------------------------------------------------------------------ */
+/* Backlight (LEDK on GPIO5, LEDC PWM)                                 */
+/* ------------------------------------------------------------------ */
+#define BK_LEDC_MODE     LEDC_LOW_SPEED_MODE
+#define BK_LEDC_TIMER    LEDC_TIMER_0
+#define BK_LEDC_CHANNEL  LEDC_CHANNEL_0
+#define BK_LEDC_RES      LEDC_TIMER_13_BIT
+#define BK_LEDC_MAX      ((1 << BK_LEDC_RES) - 1)
+
+static void backlight_init(void)
+{
+    ledc_timer_config_t timer = {
+        .duty_resolution = BK_LEDC_RES,
+        .freq_hz = 5000,
+        .speed_mode = BK_LEDC_MODE,
+        .timer_num = BK_LEDC_TIMER,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ledc_timer_config(&timer);
+
+    ledc_channel_config_t ch = {
+        .channel = BK_LEDC_CHANNEL,
+        .duty = 0,
+        .gpio_num = SPD2010_PIN_BK_LIGHT,
+        .speed_mode = BK_LEDC_MODE,
+        .timer_sel = BK_LEDC_TIMER,
+        .hpoint = 0,
+    };
+    ledc_channel_config(&ch);
+}
+
+void spd2010_set_backlight(uint8_t percent)
+{
+    if (percent > 100) {
+        percent = 100;
+    }
+    s_bl = percent;
+    uint32_t duty = (uint32_t)((uint64_t)BK_LEDC_MAX * percent / 100);
+    ledc_set_duty(BK_LEDC_MODE, BK_LEDC_CHANNEL, duty);
+    ledc_update_duty(BK_LEDC_MODE, BK_LEDC_CHANNEL);
+}
+
+uint8_t spd2010_get_backlight(void)
+{
+    return s_bl;
+}
+
+/* ------------------------------------------------------------------ */
+/* Display reset + QSPI init                                           */
+/* ------------------------------------------------------------------ */
+static void panel_reset(void)
+{
+    tca9554_set_mode(SPD2010_LCD_RST_TCA_PIN, false);
+    tca9554_set_level(SPD2010_LCD_RST_TCA_PIN, false);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    tca9554_set_level(SPD2010_LCD_RST_TCA_PIN, true);
+    vTaskDelay(pdMS_TO_TICKS(100));
+}
+
+static esp_err_t qspi_init(void)
+{
+    static const spi_bus_config_t bus_cfg = {
+        .data0_io_num = SPD2010_PIN_SDA0,
+        .data1_io_num = SPD2010_PIN_SDA1,
+        .sclk_io_num = SPD2010_PIN_SCK,
+        .data2_io_num = SPD2010_PIN_SDA2,
+        .data3_io_num = SPD2010_PIN_SDA3,
+        .data4_io_num = -1,
+        .data5_io_num = -1,
+        .data6_io_num = -1,
+        .data7_io_num = -1,
+        .max_transfer_sz = SPD2010_LCD_WIDTH * SPD2010_LCD_HEIGHT * 2,
+        .flags = SPICOMMON_BUSFLAG_MASTER,
+        .intr_flags = 0,
+    };
+    esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus_cfg, SPI_DMA_CH_AUTO);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "spi_bus_initialize failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    const esp_lcd_panel_io_spi_config_t io_cfg = {
+        .cs_gpio_num = SPD2010_PIN_CS,
+        .dc_gpio_num = -1,
+        .spi_mode = 0,
+        .pclk_hz = 80 * 1000 * 1000,
+        .trans_queue_depth = 10,
+        .on_color_trans_done = NULL,
+        .user_ctx = NULL,
+        .lcd_cmd_bits = 32,
+        .lcd_param_bits = 8,
+        .flags = {
+            .dc_low_on_data = 0,
+            .octal_mode = 0,
+            .quad_mode = 1,
+            .sio_mode = 0,
+            .lsb_first = 0,
+            .cs_high_active = 0,
+        },
+    };
+    esp_lcd_panel_io_handle_t io = NULL;
+    err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST, &io_cfg, &io);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "new_panel_io_spi failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    spd2010_vendor_config_t vendor_cfg = {
+        .flags = { .use_qspi_interface = 1 },
+    };
+    esp_lcd_panel_dev_config_t panel_cfg = {
+        .reset_gpio_num = -1,   /* reset via TCA9554 */
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = 16,
+        .flags = { .reset_active_high = 0 },
+        .vendor_config = (void *)&vendor_cfg,
+    };
+    err = esp_lcd_new_panel_spd2010(io, &panel_cfg, &s_panel);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "new_panel_spd2010 failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    esp_lcd_panel_reset(s_panel);
+    esp_lcd_panel_init(s_panel);
+    esp_lcd_panel_disp_on_off(s_panel, true);
+    return ESP_OK;
+}
+
+esp_err_t spd2010_init(void)
+{
+    if (s_ready) {
+        return ESP_OK;
+    }
+
+    backlight_init();
+    spd2010_set_backlight(0);       /* keep off until panel is up */
+
+    panel_reset();
+    esp_err_t err = qspi_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    spd2010_set_backlight(s_bl);
+    s_ready = true;
+
+    /* Bring up the touch controller (I2C 0x53) and probe it. */
+    tp_reset();
+    tp_read_version();
+
+    ESP_LOGI(TAG, "SPD2010 ready (%dx%d QSPI)", SPD2010_LCD_WIDTH, SPD2010_LCD_HEIGHT);
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Drawing                                                             */
+/* ------------------------------------------------------------------ */
+esp_err_t spd2010_fill(uint16_t color)
+{
+    if (s_panel == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const int lines = 16;
+    size_t pixels = (size_t)SPD2010_LCD_WIDTH * lines;
+    uint16_t *buf = (uint16_t *)heap_caps_malloc(pixels * 2, MALLOC_CAP_DMA);
+    if (buf == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    uint16_t c = (uint16_t)((color >> 8) | (color << 8)); /* big-endian for LCD */
+    for (size_t i = 0; i < pixels; i++) {
+        buf[i] = c;
+    }
+    esp_err_t err = ESP_OK;
+    for (int y = 0; y < SPD2010_LCD_HEIGHT; y += lines) {
+        err = esp_lcd_panel_draw_bitmap(s_panel, 0, y, SPD2010_LCD_WIDTH,
+                                        y + lines, buf);
+        if (err != ESP_OK) {
+            break;
+        }
+    }
+    free(buf);
+    return err;
+}
+
+esp_err_t spd2010_test_pattern(void)
+{
+    if (s_panel == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Fill horizontal bands with different RGB565 colors. */
+    static const uint16_t colors[] = {
+        0xF800, /* red */
+        0x07E0, /* green */
+        0x001F, /* blue */
+        0xFFE0, /* yellow */
+        0x07FF, /* cyan */
+        0xF81F, /* magenta */
+        0xFFFF, /* white */
+        0x0000, /* black */
+    };
+    int bands = sizeof(colors) / sizeof(colors[0]);
+    int band_h = SPD2010_LCD_HEIGHT / bands;
+    if (band_h < 1) {
+        band_h = 1;
+    }
+
+    const int lines = 16;
+    size_t pixels = (size_t)SPD2010_LCD_WIDTH * lines;
+    uint16_t *buf = (uint16_t *)heap_caps_malloc(pixels * 2, MALLOC_CAP_DMA);
+    if (buf == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t err = ESP_OK;
+    for (int y = 0; y < SPD2010_LCD_HEIGHT; y += lines) {
+        int band = y / band_h;
+        if (band >= bands) {
+            band = bands - 1;
+        }
+        uint16_t color = colors[band];
+        uint16_t c = (uint16_t)((color >> 8) | (color << 8));
+        for (size_t i = 0; i < pixels; i++) {
+            buf[i] = c;
+        }
+        err = esp_lcd_panel_draw_bitmap(s_panel, 0, y, SPD2010_LCD_WIDTH,
+                                        y + lines, buf);
+        if (err != ESP_OK) {
+            break;
+        }
+    }
+    free(buf);
+    return err;
+}
+
+/* ------------------------------------------------------------------ */
+/* Touch (I2C 0x53, 16-bit register addressing)                        */
+/* ------------------------------------------------------------------ */
+static i2c_master_dev_handle_t s_tp_dev;
+
+static esp_err_t tp_dev(void)
+{
+    if (s_tp_dev != NULL) {
+        return ESP_OK;
+    }
+    i2c_master_bus_handle_t bus = i2c_bus_get();
+    if (bus == NULL) {
+        return ESP_FAIL;
+    }
+    i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = SPD2010_TP_I2C_ADDR,
+        .scl_speed_hz = I2C_BUS_DEFAULT_SPEED,
+    };
+    return i2c_master_bus_add_device(bus, &cfg, &s_tp_dev);
+}
+
+static esp_err_t tp_read16(uint16_t reg, uint8_t *buf, size_t len)
+{
+    if (tp_dev() != ESP_OK) {
+        return ESP_FAIL;
+    }
+    uint8_t addr[2] = { (uint8_t)(reg >> 8), (uint8_t)reg };
+    return i2c_master_transmit_receive(s_tp_dev, addr, 2, buf, len, I2C_BUS_TIMEOUT_MS);
+}
+
+static esp_err_t tp_write16(uint16_t reg, const uint8_t *data, size_t len)
+{
+    if (tp_dev() != ESP_OK) {
+        return ESP_FAIL;
+    }
+    uint8_t b[8];
+    if (len + 2 > sizeof(b)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    b[0] = (uint8_t)(reg >> 8);
+    b[1] = (uint8_t)reg;
+    memcpy(&b[2], data, len);
+    return i2c_master_transmit(s_tp_dev, b, len + 2, I2C_BUS_TIMEOUT_MS);
+}
+
+static void tp_reset(void)
+{
+    tca9554_set_mode(SPD2010_TP_RST_TCA_PIN, false);
+    tca9554_set_level(SPD2010_TP_RST_TCA_PIN, false);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    tca9554_set_level(SPD2010_TP_RST_TCA_PIN, true);
+    vTaskDelay(pdMS_TO_TICKS(50));
+}
+
+static void tp_clear_int(void)
+{
+    uint8_t d[2] = { 0x01, 0x00 };
+    tp_write16(0x0200, d, 2);
+}
+
+/* Read firmware version (also confirms I2C comms). */
+static esp_err_t tp_read_version(void)
+{
+    uint8_t d[18];
+    esp_err_t err = tp_read16(0x2600, d, sizeof(d));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "touch version read failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    uint16_t dver = (uint16_t)((d[5] << 8) | d[4]);
+    uint32_t name_l = ((uint32_t)d[13] << 24) | ((uint32_t)d[12] << 16) |
+                      ((uint32_t)d[11] << 8) | d[10];
+    uint32_t name_h = ((uint32_t)d[17] << 24) | ((uint32_t)d[16] << 16) |
+                      ((uint32_t)d[15] << 8) | d[14];
+    ESP_LOGI(TAG, "touch fw: ver=%u name=%08lx%08lx", dver,
+             (unsigned long)name_h, (unsigned long)name_l);
+    return ESP_OK;
+}
+
+/* Read HDP report at 0x0003 into the caller buffer. */
+static esp_err_t tp_read_hdp(uint16_t read_len, uint8_t *rep)
+{
+    return tp_read16(0x0003, rep, read_len);
+}
+
+/* Read HDP status at 0xFC02: status byte + next packet length. */
+static esp_err_t tp_read_hdp_status(uint8_t *status, uint16_t *next_len)
+{
+    uint8_t d[8];
+    esp_err_t err = tp_read16(0xFC02, d, sizeof(d));
+    if (err != ESP_OK) {
+        return err;
+    }
+    *status = d[5];
+    *next_len = (uint16_t)(d[2] | (d[3] << 8));
+    return ESP_OK;
+}
+
+/* Drain any remaining HDP data (0x0003) until status == 0x82, then clear INT.
+ * Skipping this leaves the controller's HDP buffer un-drained and it stalls,
+ * which is why touch stopped updating after a while. */
+static void tp_drain_hdp(void)
+{
+    uint8_t status = 0;
+    uint16_t next_len = 0;
+    for (int guard = 0; guard < 32; guard++) {
+        if (tp_read_hdp_status(&status, &next_len) != ESP_OK) {
+            break;
+        }
+        if (status == 0x82) {
+            tp_clear_int();
+            return;
+        }
+        if (status == 0x00 && next_len > 0 && next_len <= 32) {
+            uint8_t tmp[32];
+            tp_read16(0x0003, tmp, next_len);
+            continue;
+        }
+        break;
+    }
+    tp_clear_int();
+}
+
+/* Read AND decode one touch report, mirroring the vendor state machine. */
+bool spd2010_get_touch(uint16_t *x, uint16_t *y, uint8_t *point_num)
+{
+    if (x == NULL || y == NULL || point_num == NULL) {
+        return false;
+    }
+    *point_num = 0;
+
+    /* Status/length at 0x2000: 4 bytes. */
+    uint8_t st[4];
+    if (tp_read16(0x2000, st, 4) != ESP_OK) {
+        return false;
+    }
+    bool pt_exist = (st[0] & 0x01);
+    bool gesture = (st[0] & 0x02);
+    bool aux = (st[0] & 0x08);
+    bool tic_in_bios = ((st[1] & 0x40) >> 6);
+    bool tic_in_cpu = ((st[1] & 0x20) >> 5);
+    bool tint_low = ((st[1] & 0x10) >> 4);
+    bool cpu_run = ((st[1] & 0x08) >> 3);
+    uint16_t read_len = (uint16_t)((st[3] << 8) | st[2]);
+
+    if (tic_in_bios) {
+        /* Clear TINT + CPU start. */
+        uint8_t d[2] = { 0x01, 0x00 };
+        tp_write16(0x0200, d, 2);    /* clear int */
+        uint8_t c[2] = { 0x01, 0x00 };
+        tp_write16(0x0400, c, 2);    /* cpu start */
+        return false;
+    }
+    if (tic_in_cpu) {
+        uint8_t p[2] = { 0x00, 0x00 };
+        tp_write16(0x5000, p, 2);    /* point mode */
+        tp_write16(0x4600, p, 2);    /* start */
+        tp_clear_int();
+        return false;
+    }
+    if (cpu_run && read_len == 0) {
+        tp_clear_int();
+        return false;
+    }
+    if (cpu_run && aux) {
+        tp_clear_int();
+        return false;
+    }
+    if (!(pt_exist || gesture)) {
+        return false;
+    }
+    if (read_len < 10 || read_len > 64) {
+        tp_drain_hdp();
+        return false;
+    }
+
+    uint8_t rep[64];
+    if (tp_read_hdp(read_len, rep) != ESP_OK) {
+        tp_drain_hdp();
+        return false;
+    }
+
+    uint8_t check_id = rep[4];
+    if (check_id > 0x0A) {
+        /* Not a point report (e.g. gesture); just drain + clear. */
+        tp_drain_hdp();
+        return false;
+    }
+
+    uint8_t num = (uint8_t)((read_len - 4) / 6);
+    if (num == 0) {
+        tp_drain_hdp();
+        return false;
+    }
+
+    /* First point. */
+    uint16_t px = (uint16_t)(((rep[7] & 0xF0) << 4) | rep[5]);
+    uint16_t py = (uint16_t)(((rep[7] & 0x0F) << 8) | rep[6]);
+    *x = px;
+    *y = py;
+    *point_num = num;
+
+    /* Must drain + clear INT after consuming the report. */
+    tp_drain_hdp();
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* lcd <init|on|off|fill|pattern|bl|touch> test command                */
+/* ------------------------------------------------------------------ */
+static int cmd_lcd(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: lcd <cmd>\r\n");
+        printf("  lcd init             initialize display + touch\r\n");
+        printf("  lcd fill <0xRRGGBB565-hex>  fill screen with RGB565 color\r\n");
+        printf("  lcd pattern          draw a color-bar test pattern\r\n");
+        printf("  lcd bl <0-100>       set backlight brightness\r\n");
+        printf("  lcd touch            read one touch point\r\n");
+        printf("  lcd touchloop [sec]  print touches for a while\r\n");
+        return 1;
+    }
+
+    const char *sub = argv[1];
+
+    if (strcmp(sub, "init") == 0) {
+        if (spd2010_init() != ESP_OK) {
+            printf("lcd: init failed\r\n");
+            return 1;
+        }
+        printf("lcd: init ok (%dx%d)\r\n", SPD2010_LCD_WIDTH, SPD2010_LCD_HEIGHT);
+        return 0;
+    }
+
+    if (strcmp(sub, "fill") == 0) {
+        if (argc < 3) {
+            printf("Usage: lcd fill <0xRRGGBB565>\r\n");
+            return 1;
+        }
+        if (spd2010_init() != ESP_OK) {
+            printf("lcd: init failed\r\n");
+            return 1;
+        }
+        uint16_t color = (uint16_t)strtol(argv[2], NULL, 0);
+        if (spd2010_fill(color) != ESP_OK) {
+            printf("lcd: fill failed\r\n");
+            return 1;
+        }
+        printf("lcd: filled 0x%04X\r\n", color);
+        return 0;
+    }
+
+    if (strcmp(sub, "pattern") == 0) {
+        if (spd2010_init() != ESP_OK) {
+            printf("lcd: init failed\r\n");
+            return 1;
+        }
+        if (spd2010_test_pattern() != ESP_OK) {
+            printf("lcd: pattern failed\r\n");
+            return 1;
+        }
+        printf("lcd: pattern drawn\r\n");
+        return 0;
+    }
+
+    if (strcmp(sub, "bl") == 0) {
+        if (argc < 3) {
+            printf("Usage: lcd bl <0-100>\r\n");
+            return 1;
+        }
+        int v = atoi(argv[2]);
+        if (v < 0 || v > 100) {
+            printf("lcd: brightness must be 0..100\r\n");
+            return 1;
+        }
+        spd2010_set_backlight((uint8_t)v);
+        printf("lcd: backlight = %d%%\r\n", v);
+        return 0;
+    }
+
+    if (strcmp(sub, "touch") == 0) {
+        /* SPD2010 walks an internal state machine (bios->cpu->point mode)
+         * over several read cycles before it reports coordinates, so we must
+         * poll continuously — a single read almost always returns nothing. */
+        tp_reset();
+        uint16_t x = 0, y = 0;
+        uint8_t n = 0;
+        bool got = false;
+        TickType_t end = xTaskGetTickCount() + pdMS_TO_TICKS(3000);
+        while (xTaskGetTickCount() < end) {
+            if (spd2010_get_touch(&x, &y, &n)) {
+                got = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (got) {
+            printf("lcd: touch %d point(s), x=%u y=%u\r\n", n, x, y);
+        } else {
+            printf("lcd: no touch (touch the panel within 3s)\r\n");
+        }
+        return 0;
+    }
+
+    if (strcmp(sub, "touchloop") == 0) {
+        int sec = (argc >= 3) ? atoi(argv[2]) : 10;
+        if (sec <= 0 || sec > 300) {
+            sec = 10;
+        }
+        /* No INT gating: poll the controller continuously, like the vendor
+         * LVGL driver does. */
+        tp_reset();
+        printf("lcd: touch loop %d s (touch the panel)\r\n", sec);
+        TickType_t end = xTaskGetTickCount() + pdMS_TO_TICKS(sec * 1000);
+        uint16_t lastx = 0xFFFF, lasty = 0xFFFF;
+        while (xTaskGetTickCount() < end) {
+            uint16_t x, y;
+            uint8_t n;
+            if (spd2010_get_touch(&x, &y, &n)) {
+                if (x != lastx || y != lasty) {
+                    printf("  x=%u y=%u (n=%u)\r\n", x, y, n);
+                    lastx = x;
+                    lasty = y;
+                }
+            } else {
+                lastx = lasty = 0xFFFF;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        printf("lcd: touch loop done\r\n");
+        return 0;
+    }
+
+    printf("Unknown lcd subcommand '%s' (use init|fill|pattern|bl|touch|touchloop)\r\n", sub);
+    return 1;
+}
+
+static const cli_cmd_desc_t spd2010_commands[] = {
+    { "lcd", "SPD2010 LCD: init|fill <c>|pattern|bl <0-100>|touch|touchloop [sec]",
+      cmd_lcd, NULL, 0 },
+};
+
+void spd2010_register_commands(void)
+{
+    cli_register_commands(spd2010_commands,
+                          sizeof(spd2010_commands) / sizeof(spd2010_commands[0]));
+}
