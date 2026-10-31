@@ -50,6 +50,9 @@
 /** @brief Initialize the display: QSPI bus, panel, backlight, touch. */
 esp_err_t spd2010_init(void);
 
+/** @brief Get the underlying esp_lcd panel handle (NULL if not initialized). */
+void *spd2010_get_panel(void);
+
 /** @brief Set backlight brightness (0..100). */
 void spd2010_set_backlight(uint8_t percent);
 

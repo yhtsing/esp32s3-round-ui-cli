@@ -62,20 +62,34 @@ static void backlight_init(void)
     ledc_channel_config(&ch);
 }
 
+/* Apply a PWM duty directly without touching the saved brightness value. */
+static void backlight_apply(uint8_t percent)
+{
+    if (percent > 100) {
+        percent = 100;
+    }
+    uint32_t duty = (uint32_t)((uint64_t)BK_LEDC_MAX * percent / 100);
+    ledc_set_duty(BK_LEDC_MODE, BK_LEDC_CHANNEL, duty);
+    ledc_update_duty(BK_LEDC_MODE, BK_LEDC_CHANNEL);
+}
+
 void spd2010_set_backlight(uint8_t percent)
 {
     if (percent > 100) {
         percent = 100;
     }
     s_bl = percent;
-    uint32_t duty = (uint32_t)((uint64_t)BK_LEDC_MAX * percent / 100);
-    ledc_set_duty(BK_LEDC_MODE, BK_LEDC_CHANNEL, duty);
-    ledc_update_duty(BK_LEDC_MODE, BK_LEDC_CHANNEL);
+    backlight_apply(percent);
 }
 
 uint8_t spd2010_get_backlight(void)
 {
     return s_bl;
+}
+
+void *spd2010_get_panel(void)
+{
+    return (void *)s_panel;
 }
 
 /* ------------------------------------------------------------------ */
@@ -167,7 +181,7 @@ esp_err_t spd2010_init(void)
     }
 
     backlight_init();
-    spd2010_set_backlight(0);       /* keep off until panel is up */
+    backlight_apply(0);             /* keep off until panel is up (preserve s_bl) */
 
     panel_reset();
     esp_err_t err = qspi_init();

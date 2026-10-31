@@ -1,0 +1,296 @@
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
+#include "lvgl.h"
+#include "demos/lv_demos.h"
+#include "esp_lcd_panel_ops.h"
+
+#include "spd2010.h"
+#include "commands.h"
+#include "lvgl_port.h"
+
+static const char *TAG = "lvgl_port";
+
+static lv_disp_draw_buf_t s_disp_buf;
+static lv_disp_drv_t s_disp_drv;
+static lv_indev_drv_t s_indev_drv;
+static lv_disp_t *s_disp;
+static esp_timer_handle_t s_tick_timer;
+static TaskHandle_t s_lvgl_task;
+static bool s_ready;
+static SemaphoreHandle_t s_lvgl_mutex;
+
+#define LVGL_BUF_LINES   40
+#define LVGL_TICK_MS     2
+
+void lvgl_port_lock(void)
+{
+    if (s_lvgl_mutex) {
+        xSemaphoreTakeRecursive(s_lvgl_mutex, portMAX_DELAY);
+    }
+}
+
+void lvgl_port_unlock(void)
+{
+    if (s_lvgl_mutex) {
+        xSemaphoreGiveRecursive(s_lvgl_mutex);
+    }
+}
+
+static void tick_cb(void *arg)
+{
+    lv_tick_inc(LVGL_TICK_MS);
+}
+
+/* SPD2010 (QSPI) requires the draw window X range to be aligned to 4 pixels,
+ * otherwise the panel ignores/misrenders the update (symptom: black/white
+ * scrambled screen). Round the area like the vendor driver does. */
+static void rounder_cb(lv_disp_drv_t *drv, lv_area_t *area)
+{
+    area->x1 = (area->x1 >> 2) << 2;
+    area->x2 = ((area->x2 >> 2) << 2) + 3;
+}
+
+/* Draw buffer -> panel. LVGL color is RGB565 (2 bytes, byte-swapped via CONFIG_LV_COLOR_16_SWAP). */
+static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
+{
+    esp_lcd_panel_handle_t panel = (esp_lcd_panel_handle_t)drv->user_data;
+    esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1,
+                              area->x2 + 1, area->y2 + 1, color_map);
+    lv_disp_flush_ready(drv);
+}
+
+static void touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
+{
+    uint16_t x = 0, y = 0;
+    uint8_t n = 0;
+    if (spd2010_get_touch(&x, &y, &n)) {
+        data->point.x = x;
+        data->point.y = y;
+        data->state = LV_INDEV_STATE_PR;
+    } else {
+        data->state = LV_INDEV_STATE_REL;
+    }
+}
+
+static void lvgl_task(void *arg)
+{
+    while (1) {
+        lvgl_port_lock();
+        uint32_t wait = lv_timer_handler();
+        lvgl_port_unlock();
+        if (wait < 5) {
+            wait = 5;
+        }
+        vTaskDelay(pdMS_TO_TICKS(wait));
+    }
+}
+
+esp_err_t lvgl_port_init(void)
+{
+    if (s_ready) {
+        return ESP_OK;
+    }
+
+    /* Display must be up first. */
+    esp_err_t err = spd2010_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "spd2010_init failed");
+        return err;
+    }
+    esp_lcd_panel_handle_t panel = (esp_lcd_panel_handle_t)spd2010_get_panel();
+    if (panel == NULL) {
+        return ESP_FAIL;
+    }
+
+    /* Recursive mutex: LVGL must be accessed from one context at a time. */
+    s_lvgl_mutex = xSemaphoreCreateRecursiveMutex();
+    if (s_lvgl_mutex == NULL) {
+        ESP_LOGE(TAG, "failed to create LVGL mutex");
+        return ESP_ERR_NO_MEM;
+    }
+
+    lvgl_port_lock();
+    lv_init();
+
+    /* Draw buffers in internal DMA-capable RAM (SPI DMA can't read PSRAM). */
+    const size_t pixels = SPD2010_LCD_WIDTH * LVGL_BUF_LINES;
+    lv_color_t *buf1 = heap_caps_malloc(pixels * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    lv_color_t *buf2 = heap_caps_malloc(pixels * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (buf1 == NULL || buf2 == NULL) {
+        ESP_LOGE(TAG, "no memory for LVGL draw buffers");
+        free(buf1);
+        free(buf2);
+        return ESP_ERR_NO_MEM;
+    }
+    lv_disp_draw_buf_init(&s_disp_buf, buf1, buf2, pixels);
+
+    lv_disp_drv_init(&s_disp_drv);
+    s_disp_drv.hor_res = SPD2010_LCD_WIDTH;
+    s_disp_drv.ver_res = SPD2010_LCD_HEIGHT;
+    s_disp_drv.flush_cb = flush_cb;
+    s_disp_drv.rounder_cb = rounder_cb;
+    s_disp_drv.draw_buf = &s_disp_buf;
+    s_disp_drv.user_data = panel;
+    s_disp = lv_disp_drv_register(&s_disp_drv);
+
+    lv_indev_drv_init(&s_indev_drv);
+    s_indev_drv.type = LV_INDEV_TYPE_POINTER;
+    s_indev_drv.disp = s_disp;
+    s_indev_drv.read_cb = touch_read_cb;
+    lv_indev_drv_register(&s_indev_drv);
+
+    const esp_timer_create_args_t tick_args = {
+        .callback = &tick_cb,
+        .name = "lvgl_tick",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&tick_args, &s_tick_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(s_tick_timer, LVGL_TICK_MS * 1000));
+
+    lvgl_port_unlock();
+
+    s_ready = true;
+    xTaskCreate(lvgl_task, "lvgl", LVGL_PORT_TASK_STACK_SIZE, NULL,
+                LVGL_PORT_TASK_PRIORITY, &s_lvgl_task);
+
+    ESP_LOGI(TAG, "LVGL port ready (%dx%d, %d-line buffers)",
+             SPD2010_LCD_WIDTH, SPD2010_LCD_HEIGHT, LVGL_BUF_LINES);
+    return ESP_OK;
+}
+
+bool lvgl_port_is_ready(void)
+{
+    return s_ready;
+}
+
+void lvgl_port_show_demo(void)
+{
+    lvgl_port_lock();
+#if CONFIG_LV_USE_DEMO_WIDGETS
+    lv_demo_widgets();
+#else
+    ESP_LOGW(TAG, "widgets demo not enabled in sdkconfig");
+#endif
+    lvgl_port_unlock();
+}
+
+/* Button click -> switch to the widgets demo. Runs in the LVGL task context. */
+static void demo_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    lvgl_port_show_demo();
+}
+
+void lvgl_port_show_boot(void)
+{
+    lvgl_port_lock();
+
+    lv_obj_t *scr = lv_scr_act();
+
+    /* Dark background so a working panel is obvious (not white/uninit). */
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x102030), 0);
+
+    lv_obj_t *title = lv_label_create(scr);
+    lv_label_set_text(title, "ESP32-S3 CLI");
+    lv_obj_set_style_text_color(title, lv_color_hex(0x00E0FF), 0);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_16, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 40);
+
+    lv_obj_t *sub = lv_label_create(scr);
+    lv_label_set_text(sub, "SPD2010 412x412  LVGL 8.3");
+    lv_obj_set_style_text_color(sub, lv_color_hex(0xE0E0E0), 0);
+    lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 90);
+
+    lv_obj_t *btn = lv_btn_create(scr);
+    lv_obj_set_size(btn, 160, 60);
+    lv_obj_align(btn, LV_ALIGN_CENTER, 0, 20);
+    lv_obj_add_event_cb(btn, demo_btn_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *btn_label = lv_label_create(btn);
+    lv_label_set_text(btn_label, "UI demo");
+    lv_obj_center(btn_label);
+
+    lvgl_port_unlock();
+
+    ESP_LOGI(TAG, "boot screen drawn");
+}
+
+/* ------------------------------------------------------------------ */
+/* ui <init|demo> test command                                        */
+/* ------------------------------------------------------------------ */
+static int cmd_ui(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("Usage: ui <cmd>\r\n");
+        printf("  ui init   initialize LVGL + display + touch\r\n");
+        printf("  ui boot   show the boot/home screen\r\n");
+        printf("  ui demo   run the LVGL widgets demo\r\n");
+        return 1;
+    }
+
+    const char *sub = argv[1];
+
+    if (strcmp(sub, "init") == 0) {
+        if (lvgl_port_init() != ESP_OK) {
+            printf("ui: init failed\r\n");
+            return 1;
+        }
+        printf("ui: LVGL init ok\r\n");
+        return 0;
+    }
+
+    if (strcmp(sub, "boot") == 0) {
+        if (lvgl_port_init() != ESP_OK) {
+            printf("ui: init failed\r\n");
+            return 1;
+        }
+        lvgl_port_show_boot();
+        printf("ui: boot screen shown\r\n");
+        return 0;
+    }
+
+    if (strcmp(sub, "demo") == 0) {
+        if (lvgl_port_init() != ESP_OK) {
+            printf("ui: init failed\r\n");
+            return 1;
+        }
+        lvgl_port_show_demo();
+        printf("ui: widgets demo started\r\n");
+        return 0;
+    }
+
+    printf("Unknown ui subcommand '%s' (use init|demo)\r\n", sub);
+    return 1;
+}
+
+static const cli_cmd_desc_t lvgl_port_commands[] = {
+    { "ui", "LVGL: init | boot | demo", cmd_ui, NULL, 0 },
+};
+
+void lvgl_port_register_commands(void)
+{
+    cli_register_commands(lvgl_port_commands,
+                          sizeof(lvgl_port_commands) / sizeof(lvgl_port_commands[0]));
+}
+
+/* ------------------------------------------------------------------ */
+/* Startup task: bring up LCD + LVGL at boot                          */
+/* ------------------------------------------------------------------ */
+void lvgl_start_task(void *arg)
+{
+    if (lvgl_port_init() != ESP_OK) {
+        ESP_LOGE(TAG, "startup init failed");
+        vTaskDelete(NULL);
+        return;
+    }
+    lvgl_port_show_boot();
+    ESP_LOGI(TAG, "LCD + LVGL initialized at startup");
+    vTaskDelete(NULL);
+}

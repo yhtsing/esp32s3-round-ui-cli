@@ -10,6 +10,7 @@
 #include "pcf85063.h"
 #include "qmi8658.h"
 #include "sd_card.h"
+#include "lvgl_port.h"
 
 static const char *TAG = "app";
 
@@ -39,6 +40,8 @@ static const app_task_desc_t g_tasks[] = {
       .priority = QMI8658_TASK_PRIORITY, .arg = NULL },
     { .entry = sd_task, .name = "sd", .stack_size = SD_TASK_STACK_SIZE,
       .priority = SD_TASK_PRIORITY, .arg = NULL },
+    { .entry = lvgl_start_task, .name = "ui", .stack_size = LVGL_START_TASK_STACK_SIZE,
+      .priority = LVGL_START_TASK_PRIORITY, .arg = NULL },
 };
 
 void app_main(void)

@@ -15,6 +15,7 @@
 #include "sd_card.h"
 #include "pcm5101.h"
 #include "spd2010.h"
+#include "lvgl_port.h"
 
 #if (CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM || \
      CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_USB_CDC)
@@ -62,6 +63,7 @@ void cli_task(void *arg)
     sd_register_commands();
     pcm5101_register_commands();
     spd2010_register_commands();
+    lvgl_port_register_commands();
 
     /* Start the REPL: its internal task begins reading commands. */
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
