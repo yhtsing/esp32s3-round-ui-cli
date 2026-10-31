@@ -45,5 +45,11 @@ esp_err_t pcm5101_write(const int16_t *samples, size_t count, uint32_t timeout_m
 /** @brief Play a simple sine tone of the given frequency/duration. */
 esp_err_t pcm5101_play_tone(uint32_t freq_hz, uint32_t duration_ms);
 
-/** @brief Register the "audio" CLI command (PCM5101 test). */
+/** @brief Whether an async playback (via the audio player) is in progress. */
+bool pcm5101_is_playing(void);
+
+/** @brief Stop the current async playback. */
+esp_err_t pcm5101_stop(void);
+
+/** @brief Register the "spk" CLI command (PCM5101 test). */
 void pcm5101_register_commands(void);

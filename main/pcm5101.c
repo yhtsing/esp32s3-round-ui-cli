@@ -9,6 +9,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "audio_player.h"
+
 #include "commands.h"
 #include "sd_card.h"
 #include "pcm5101.h"
@@ -18,6 +20,8 @@ static const char *TAG = "pcm5101";
 static i2s_chan_handle_t s_tx;
 static uint32_t s_rate = PCM5101_SAMPLE_RATE;
 static uint8_t s_volume = 80;
+static bool s_player_ready;
+static volatile bool s_playing;
 
 esp_err_t pcm5101_init(uint32_t sample_rate)
 {
@@ -172,7 +176,142 @@ esp_err_t pcm5101_play_tone(uint32_t freq_hz, uint32_t duration_ms)
 }
 
 /* ------------------------------------------------------------------ */
-/* WAV playback helper                                                 */
+/* Async playback via chmorgan/esp-audio-player (MP3 + WAV)            */
+/* ------------------------------------------------------------------ */
+static esp_err_t player_write_cb(void *buf, size_t len, size_t *written, uint32_t timeout_ms)
+{
+    if (s_tx == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Apply software volume in place-safe way: the player's buffer is ours to
+     * consume, so scale directly (16-bit samples). */
+    int16_t *p = (int16_t *)buf;
+    size_t count = len / sizeof(int16_t);
+    float factor = s_volume / 100.0f;
+    if (factor != 1.0f) {
+        for (size_t i = 0; i < count; i++) {
+            p[i] = (int16_t)(p[i] * factor);
+        }
+    }
+    return i2s_channel_write(s_tx, buf, len, written, timeout_ms);
+}
+
+static esp_err_t player_clk_cb(uint32_t rate, uint32_t bits, i2s_slot_mode_t ch)
+{
+    if (s_tx == NULL) {
+        esp_err_t err = pcm5101_init(rate);
+        if (err != ESP_OK) {
+            return err;
+        }
+        return ESP_OK;
+    }
+    i2s_std_clk_config_t clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(rate);
+    i2s_std_slot_config_t slot_cfg =
+        I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG((i2s_data_bit_width_t)bits, ch);
+    i2s_channel_disable(s_tx);
+    i2s_channel_reconfig_std_clock(s_tx, &clk_cfg);
+    i2s_channel_reconfig_std_slot(s_tx, &slot_cfg);
+    i2s_channel_enable(s_tx);
+    s_rate = rate;
+    return ESP_OK;
+}
+
+static esp_err_t player_mute_cb(AUDIO_PLAYER_MUTE_SETTING setting)
+{
+    (void)setting;
+    return ESP_OK;
+}
+
+static void player_event_cb(audio_player_cb_ctx_t *ctx)
+{
+    switch (ctx->audio_event) {
+    case AUDIO_PLAYER_CALLBACK_EVENT_IDLE:
+        ESP_LOGI(TAG, "playback finished");
+        s_playing = false;
+        break;
+    case AUDIO_PLAYER_CALLBACK_EVENT_PLAYING:
+        ESP_LOGI(TAG, "playback started");
+        s_playing = true;
+        break;
+    case AUDIO_PLAYER_CALLBACK_EVENT_PAUSE:
+        ESP_LOGI(TAG, "playback paused");
+        break;
+    case AUDIO_PLAYER_CALLBACK_EVENT_UNKNOWN_FILE_TYPE:
+        ESP_LOGE(TAG, "unknown file type");
+        s_playing = false;
+        break;
+    default:
+        break;
+    }
+}
+
+static esp_err_t player_ensure_init(void)
+{
+    if (s_player_ready) {
+        return ESP_OK;
+    }
+    if (s_tx == NULL) {
+        esp_err_t err = pcm5101_init(PCM5101_SAMPLE_RATE);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    audio_player_config_t cfg = {
+        .mute_fn = player_mute_cb,
+        .write_fn = player_write_cb,
+        .clk_set_fn = player_clk_cb,
+        .priority = 5,
+        .coreID = tskNO_AFFINITY,
+    };
+    esp_err_t err = audio_player_new(cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "audio_player_new failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    audio_player_callback_register(player_event_cb, NULL);
+    s_player_ready = true;
+    return ESP_OK;
+}
+
+/* Start async playback of an MP3/WAV file. Returns immediately. */
+static esp_err_t player_play_file(const char *path)
+{
+    esp_err_t err = player_ensure_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        ESP_LOGE(TAG, "cannot open %s", path);
+        return ESP_FAIL;
+    }
+    err = audio_player_play(fp);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "audio_player_play failed: %s", esp_err_to_name(err));
+        fclose(fp);
+        return err;
+    }
+    /* fp is owned/fclosed by the player from here on. */
+    s_playing = true;
+    return ESP_OK;
+}
+
+bool pcm5101_is_playing(void)
+{
+    return s_playing;
+}
+
+esp_err_t pcm5101_stop(void)
+{
+    if (!s_player_ready) {
+        return ESP_OK;
+    }
+    s_playing = false;
+    return audio_player_stop();
+}
+
+/* ------------------------------------------------------------------ */
+/* WAV playback helper (handwritten, kept for reference; not called)   */
 /* ------------------------------------------------------------------ */
 static uint16_t rd_le16(const uint8_t *p)
 {
@@ -298,7 +437,9 @@ static int cmd_spk(int argc, char **argv)
         printf("  spk deinit            release I2S DAC\r\n");
         printf("  spk vol <0-100>       set software volume\r\n");
         printf("  spk tone <hz> [ms]    play a sine tone (default 1000 ms)\r\n");
-        printf("  spk play <path>       play a 16-bit stereo WAV from SD\r\n");
+        printf("  spk play <path>       play MP3/WAV from SD (async)\r\n");
+        printf("  spk stop              stop the current playback\r\n");
+        printf("  spk status            show playback state\r\n");
         return 1;
     }
 
@@ -357,7 +498,7 @@ static int cmd_spk(int argc, char **argv)
     if (strcmp(sub, "play") == 0) {
         if (argc < 3) {
             printf("Usage: spk play <path>\r\n");
-            printf("  e.g. spk play /sdcard/rec.wav\r\n");
+            printf("  e.g. spk play /sdcard/song.mp3\r\n");
             return 1;
         }
         if (!sd_card_present()) {
@@ -368,21 +509,31 @@ static int cmd_spk(int argc, char **argv)
             printf("spk: failed to mount SD card\r\n");
             return 1;
         }
-        printf("spk: playing %s ...\r\n", argv[2]);
-        if (play_wav(argv[2]) != ESP_OK) {
+        if (player_play_file(argv[2]) != ESP_OK) {
             printf("spk: playback failed\r\n");
             return 1;
         }
-        printf("spk: done\r\n");
+        printf("spk: playing %s (use 'spk stop' to stop)\r\n", argv[2]);
         return 0;
     }
 
-    printf("Unknown spk subcommand '%s' (use init|deinit|vol|tone|play)\r\n", sub);
+    if (strcmp(sub, "stop") == 0) {
+        pcm5101_stop();
+        printf("spk: stopped\r\n");
+        return 0;
+    }
+
+    if (strcmp(sub, "status") == 0) {
+        printf("spk: %s\r\n", pcm5101_is_playing() ? "playing" : "idle");
+        return 0;
+    }
+
+    printf("Unknown spk subcommand '%s' (use init|deinit|vol|tone|play|stop|status)\r\n", sub);
     return 1;
 }
 
 static const cli_cmd_desc_t pcm5101_commands[] = {
-    { "spk", "PCM5101A DAC: init|deinit|vol <0-100>|tone <hz> [ms]|play <path>",
+    { "spk", "PCM5101A DAC: init|deinit|vol <0-100>|tone <hz> [ms]|play <path>|stop|status",
       cmd_spk, NULL, 0 },
 };
 
