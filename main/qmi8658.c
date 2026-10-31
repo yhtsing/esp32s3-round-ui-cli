@@ -553,6 +553,11 @@ void qmi8658_task(void *arg)
         uint8_t rising = s1 & (uint8_t)~last_s1;  /* bits newly set since last poll */
 
         if (rising & QMI8658_EVT_TAP) {
+            /* Read TAP_STATUS to both get the tap type and clear the flag.
+             * IMPORTANT: only report when the type is a valid SINGLE/DOUBLE.
+             * STATUS1's tap bit can re-assert spuriously while TAP_STATUS
+             * reports NONE (0) — treating that as a tap caused endless
+             * "tap detected" spam. */
             uint8_t tap = 0;
             uint8_t type = 0;
             if (qmi8658_read_tap_status(&tap) == ESP_OK) {
@@ -560,14 +565,10 @@ void qmi8658_task(void *arg)
             }
             now_ticks = xTaskGetTickCount();
             bool cooldown = (now_ticks - last_tap_ms) < pdMS_TO_TICKS(500);
-            if (!cooldown) {
-                if (type == QMI8658_TAP_TYPE_DOUBLE) {
-                    ESP_LOGI(TAG, "tap: double");
-                } else if (type == QMI8658_TAP_TYPE_SINGLE) {
-                    ESP_LOGI(TAG, "tap: single");
-                } else {
-                    ESP_LOGI(TAG, "tap detected");
-                }
+            if ((type == QMI8658_TAP_TYPE_SINGLE || type == QMI8658_TAP_TYPE_DOUBLE)
+                && !cooldown) {
+                ESP_LOGI(TAG, "tap: %s",
+                         type == QMI8658_TAP_TYPE_DOUBLE ? "double" : "single");
                 last_tap_ms = now_ticks;
             }
         }
