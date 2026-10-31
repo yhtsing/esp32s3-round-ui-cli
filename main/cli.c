@@ -13,6 +13,7 @@
 #include "qmi8658.h"
 #include "dmic.h"
 #include "sd_card.h"
+#include "pcm5101.h"
 
 #if (CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM || \
      CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG || CONFIG_ESP_CONSOLE_USB_CDC)
@@ -32,6 +33,10 @@ void cli_task(void *arg)
     esp_console_repl_t *repl = NULL;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
     repl_config.prompt = "cli> ";
+    /* Command handlers run inside this REPL task; give it more stack so
+     * commands that call deep driver stacks (I2S, FATFS, ...) don't overflow
+     * the 4 KB default. */
+    repl_config.task_stack_size = 8192;
 
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     esp_console_dev_usb_serial_jtag_config_t dev_config =
@@ -54,6 +59,7 @@ void cli_task(void *arg)
     qmi8658_register_commands();
     dmic_register_commands();
     sd_register_commands();
+    pcm5101_register_commands();
 
     /* Start the REPL: its internal task begins reading commands. */
     ESP_ERROR_CHECK(esp_console_start_repl(repl));

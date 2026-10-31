@@ -10,6 +10,7 @@
 
 #include "commands.h"
 #include "sd_card.h"
+#include "pcm5101.h"
 #include "dmic.h"
 
 static const char *TAG = "dmic";
@@ -180,8 +181,68 @@ static int mic_record(const char *path, int seconds)
     return (int)written;
 }
 
+/*
+ * Real-time loopback: read from the DMIC and write to the PCM5101 speaker.
+ * The mic is mono; the sample is duplicated to left+right for the DAC.
+ * Runs for `seconds` (0 = until Ctrl-C is sent to stop the console).
+ */
+static void mic_loop(int seconds)
+{
+    if (dmic_init() != ESP_OK) {
+        printf("mic: init failed\r\n");
+        return;
+    }
+    if (pcm5101_init(DMIC_SAMPLE_RATE) != ESP_OK) {
+        printf("mic: dac init failed\r\n");
+        dmic_deinit();
+        return;
+    }
+
+    printf("mic: loopback started (%s)\r\n",
+           seconds > 0 ? "timed" : "press reset to stop");
+
+    const size_t frames = 256;
+    int16_t *mono = malloc(frames * sizeof(int16_t));
+    int16_t *stereo = malloc(frames * 2 * sizeof(int16_t));
+    if (mono == NULL || stereo == NULL) {
+        free(mono);
+        free(stereo);
+        pcm5101_deinit();
+        dmic_deinit();
+        printf("mic: out of memory\r\n");
+        return;
+    }
+    int32_t total_frames = seconds > 0 ? seconds * DMIC_SAMPLE_RATE : -1;
+
+    while (total_frames != 0) {
+        size_t n = frames;
+        if (total_frames > 0 && (int32_t)n > total_frames) {
+            n = total_frames;
+        }
+        if (dmic_read(mono, n, NULL, 1000) != ESP_OK) {
+            break;
+        }
+        for (size_t i = 0; i < n; i++) {
+            stereo[i * 2 + 0] = mono[i];
+            stereo[i * 2 + 1] = mono[i];
+        }
+        if (pcm5101_write(stereo, n * 2, 1000) != ESP_OK) {
+            break;
+        }
+        if (total_frames > 0) {
+            total_frames -= (int32_t)n;
+        }
+    }
+
+    free(mono);
+    free(stereo);
+    pcm5101_deinit();
+    dmic_deinit();
+    printf("mic: loopback stopped\r\n");
+}
+
 /* ------------------------------------------------------------------ */
-/* mic <init|deinit|read|level|rec> test command                       */
+/* mic <init|deinit|read|level|rec|loop> test command                  */
 /* ------------------------------------------------------------------ */
 static int cmd_mic(int argc, char **argv)
 {
@@ -192,6 +253,7 @@ static int cmd_mic(int argc, char **argv)
         printf("  mic level    read ~1s and print peak/RMS level\r\n");
         printf("  mic read     read 256 samples and print a few values\r\n");
         printf("  mic rec <path> [sec]  record a WAV to SD (default 5s)\r\n");
+        printf("  mic loop [sec]  real-time loopback: mic -> speaker (0=forever)\r\n");
         return 1;
     }
 
@@ -307,12 +369,22 @@ static int cmd_mic(int argc, char **argv)
         return 0;
     }
 
-    printf("Unknown mic subcommand '%s' (use init|deinit|read|level|rec)\r\n", sub);
+    if (strcmp(sub, "loop") == 0) {
+        int seconds = (argc >= 3) ? atoi(argv[2]) : 10;
+        if (seconds < 0 || seconds > 600) {
+            printf("mic: invalid duration %d (0..600 s, 0=forever)\r\n", seconds);
+            return 1;
+        }
+        mic_loop(seconds);
+        return 0;
+    }
+
+    printf("Unknown mic subcommand '%s' (use init|deinit|read|level|rec|loop)\r\n", sub);
     return 1;
 }
 
 static const cli_cmd_desc_t dmic_commands[] = {
-    { "mic", "I2S digital mic: init|deinit|read|level|rec <path> [sec]", cmd_mic, NULL, 0 },
+    { "mic", "I2S digital mic: init|deinit|read|level|rec <path> [sec]|loop [sec]", cmd_mic, NULL, 0 },
 };
 
 void dmic_register_commands(void)
