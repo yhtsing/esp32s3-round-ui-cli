@@ -1,3 +1,20 @@
+/*
+ * lvgl_port.c - LVGL 图形库移植层（对接 SPD2010 屏 + 触摸）
+ * ============================================================================
+ * LVGL 是一个 GUI 库，它自己不直接操作硬件，需要通过"移植层"对接：
+ *   1. 显示：LVGL 画好一块区域后，调用 flush_cb 把像素送到屏上
+ *   2. 输入：LVGL 通过 read_cb 读取触摸坐标
+ *   3. 心跳：LVGL 需要知道"过了多少毫秒"，用 esp_timer 定时调 lv_tick_inc
+ *   4. 调度：一个任务循环调用 lv_timer_handler() 处理 LVGL 的刷新/动画
+ *
+ * 重要：LVGL 不是线程安全的！任何在 LVGL 任务之外调用 LVGL API 的代码
+ *       （例如 lcd 命令、ui 命令）都必须用 lvgl_port_lock()/unlock() 包住，
+ *       否则会和后台刷新任务同时改 LVGL 内部数据 -> 崩溃或错乱。
+ *
+ * 本文件还提供 "ui" 串口命令（init/boot/demo）和开机启动任务 lvgl_start_task。
+ * ============================================================================
+ */
+
 #include <stdio.h>
 #include <string.h>
 
@@ -82,6 +99,9 @@ static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *colo
     }
 }
 
+/* 触摸读取回调：LVGL 每次要更新触摸状态时会调用这里。
+ * spd2010_get_touch() 返回 true 表示有触摸，把坐标交给 LVGL，
+ * 否则告诉 LVGL "松开"状态。注意 LVGL 一次只上报一个点。 */
 static void touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     uint16_t x = 0, y = 0;
@@ -95,14 +115,15 @@ static void touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
     }
 }
 
+/* 后台 LVGL 任务循环：定期处理 LVGL 的刷新、动画、输入等 */
 static void lvgl_task(void *arg)
 {
     while (1) {
-        lvgl_port_lock();
-        uint32_t wait = lv_timer_handler();
-        lvgl_port_unlock();
+        lvgl_port_lock();                         /* 加锁，独占访问 LVGL */
+        uint32_t wait = lv_timer_handler();       /* 处理一次内部定时器，返回下次需等待的毫秒 */
+        lvgl_port_unlock();                       /* 解锁 */
         if (wait < 5) {
-            wait = 5;
+            wait = 5;                             /* 至少等 5ms，避免空转占满 CPU */
         }
         vTaskDelay(pdMS_TO_TICKS(wait));
     }
@@ -111,7 +132,7 @@ static void lvgl_task(void *arg)
 esp_err_t lvgl_port_init(void)
 {
     if (s_ready) {
-        return ESP_OK;
+        return ESP_OK;   /* 已初始化，避免重复初始化 */
     }
 
     /* Display must be up first. */
@@ -167,20 +188,22 @@ esp_err_t lvgl_port_init(void)
     lv_disp_draw_buf_init(&s_disp_buf, buf1, buf2, pixels);
 
     lv_disp_drv_init(&s_disp_drv);
-    s_disp_drv.hor_res = SPD2010_LCD_WIDTH;
-    s_disp_drv.ver_res = SPD2010_LCD_HEIGHT;
-    s_disp_drv.flush_cb = flush_cb;
-    s_disp_drv.rounder_cb = rounder_cb;
-    s_disp_drv.draw_buf = &s_disp_buf;
-    s_disp_drv.user_data = panel;
-    s_disp = lv_disp_drv_register(&s_disp_drv);
+    s_disp_drv.hor_res = SPD2010_LCD_WIDTH;      /* 水平分辨率 */
+    s_disp_drv.ver_res = SPD2010_LCD_HEIGHT;     /* 垂直分辨率 */
+    s_disp_drv.flush_cb = flush_cb;              /* 把画面送到屏的回调 */
+    s_disp_drv.rounder_cb = rounder_cb;          /* 对齐绘制区域(SPD2010 要求 4 像素对齐) */
+    s_disp_drv.draw_buf = &s_disp_buf;           /* LVGL 的绘制缓冲 */
+    s_disp_drv.user_data = panel;                /* 把面板句柄透传给 flush_cb */
+    s_disp = lv_disp_drv_register(&s_disp_drv);  /* 注册显示驱动 */
 
+    /* 注册触摸输入设备 */
     lv_indev_drv_init(&s_indev_drv);
-    s_indev_drv.type = LV_INDEV_TYPE_POINTER;
+    s_indev_drv.type = LV_INDEV_TYPE_POINTER;     /* 指针类型(触摸屏) */
     s_indev_drv.disp = s_disp;
-    s_indev_drv.read_cb = touch_read_cb;
+    s_indev_drv.read_cb = touch_read_cb;         /* 读触摸坐标的回调 */
     lv_indev_drv_register(&s_indev_drv);
 
+    /* 用 esp_timer 每 2ms 给 LVGL 累加时间(心跳)，LVGL 靠它计算动画/超时 */
     const esp_timer_create_args_t tick_args = {
         .callback = &tick_cb,
         .name = "lvgl_tick",
@@ -222,6 +245,9 @@ static void demo_btn_cb(lv_event_t *e)
     lvgl_port_show_demo();
 }
 
+/* 绘制一个简单的开机/主界面：深色背景 + 标题 + 副标题 + 一个按钮。
+ * 深色背景便于一眼看出"屏正常工作"(否则未初始化时是白屏)。
+ * 画界面要持有 LVGL 锁。 */
 void lvgl_port_show_boot(void)
 {
     lvgl_port_lock();
@@ -317,6 +343,7 @@ void lvgl_port_register_commands(void)
 /* ------------------------------------------------------------------ */
 /* Startup task: bring up LCD + LVGL at boot                          */
 /* ------------------------------------------------------------------ */
+/* 开机任务入口：初始化 LCD + LVGL，画出开机界面，然后自删(刷新在后台任务里持续运行) */
 void lvgl_start_task(void *arg)
 {
     if (lvgl_port_init() != ESP_OK) {

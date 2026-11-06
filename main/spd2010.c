@@ -1,3 +1,25 @@
+/*
+ * spd2010.c - SPD2010 圆形屏（412x412, QSPI）+ 触摸 驱动
+ * ============================================================================
+ * 本文件负责：
+ *   1. 屏幕初始化：复位 -> QSPI 总线 -> 面板 -> 开显示 -> 背光
+ *   2. 背光亮度控制（LEDK 接 GPIO5，用 LEDC 产生 PWM 调亮度）
+ *   3. 整屏填充 / 彩条测试图案（分块写入 GRAM）
+ *   4. 触摸读取（SPD2010 触摸芯片，I2C 地址 0x53，16 位寄存器地址）
+ *   5. 与 LVGL 的互斥（写屏时加锁，避免和 LVGL 后台刷新抢 GRAM）
+ *   6. "lcd" 串口命令（init/fill/pattern/te/bl/touch/touchloop）
+ *
+ * 新手必读概念：
+ *   - QSPI：用 4 条数据线传像素，比普通 SPI 快。本屏用 QSPI 接口。
+ *   - GRAM：屏幕内部的显存。我们通过 CASET/RASET(设窗口)+RAMWR(写数据) 往
+ *     指定矩形区域写像素。
+ *   - TE(Tearing Effect)：面板每刷新一帧会在 TE 引脚输出一个脉冲(本例约60Hz)。
+ *     在 TE 上升沿后再写 GRAM，可让写入和面板扫描对齐，减少"撕裂"。
+ *   - RGB565：每像素 16 位(红5绿6蓝5)，2 字节；送屏前要交换高低字节。
+ *   - 分块写：整屏 412x412x2≈340KB，内部内存放不下，所以按若干行一块分多次写。
+ * ============================================================================
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,6 +110,7 @@ bool spd2010_wait_te(uint32_t timeout_ms)
 
 static void backlight_init(void)
 {
+    /* 配置 LEDC 定时器：13 位分辨率、5kHz，避免人眼看到闪烁 */
     ledc_timer_config_t timer = {
         .duty_resolution = BK_LEDC_RES,
         .freq_hz = 5000,
@@ -97,6 +120,7 @@ static void backlight_init(void)
     };
     ledc_timer_config(&timer);
 
+    /* 配置 LEDC 通道，绑定 GPIO5（LEDK），初始占空比 0（最暗） */
     ledc_channel_config_t ch = {
         .channel = BK_LEDC_CHANNEL,
         .duty = 0,
@@ -141,6 +165,9 @@ void *spd2010_get_panel(void)
 /* ------------------------------------------------------------------ */
 /* Display reset + QSPI init                                           */
 /* ------------------------------------------------------------------ */
+/* 复位屏幕：RST 接在 TCA9554 扩展器的 P2 上（不是 ESP32 的 GPIO），
+ * 所以通过 I2C 扩展器拉低/拉高来复位。低电平保持 100ms，拉高后再等 100ms
+ * 让面板内部稳定，这是厂商要求的复位时序。 */
 static void panel_reset(void)
 {
     tca9554_set_mode(SPD2010_LCD_RST_TCA_PIN, false);
@@ -152,6 +179,7 @@ static void panel_reset(void)
 
 static esp_err_t qspi_init(void)
 {
+    /* 1. 初始化 QSPI 总线（SPI2），data0~data3 四条数据线 + 时钟 */
     static const spi_bus_config_t bus_cfg = {
         .data0_io_num = SPD2010_PIN_SDA0,
         .data1_io_num = SPD2010_PIN_SDA1,
@@ -174,18 +202,18 @@ static esp_err_t qspi_init(void)
 
     const esp_lcd_panel_io_spi_config_t io_cfg = {
         .cs_gpio_num = SPD2010_PIN_CS,
-        .dc_gpio_num = -1,
+        .dc_gpio_num = -1,          /* QSPI 没有独立的 D/C 脚，命令用 opcode 区分 */
         .spi_mode = 0,
-        .pclk_hz = 80 * 1000 * 1000,
+        .pclk_hz = 80 * 1000 * 1000,/* 80MHz */
         .trans_queue_depth = 10,
         .on_color_trans_done = NULL,
         .user_ctx = NULL,
-        .lcd_cmd_bits = 32,
+        .lcd_cmd_bits = 32,         /* QSPI 命令是 32 位(含 opcode) */
         .lcd_param_bits = 8,
         .flags = {
             .dc_low_on_data = 0,
             .octal_mode = 0,
-            .quad_mode = 1,
+            .quad_mode = 1,         /* 用 4 条数据线传数据 = QSPI */
             .sio_mode = 0,
             .lsb_first = 0,
             .cs_high_active = 0,
@@ -223,23 +251,23 @@ static esp_err_t qspi_init(void)
 esp_err_t spd2010_init(void)
 {
     if (s_ready) {
-        return ESP_OK;
+        return ESP_OK;   /* 已初始化过，直接返回，避免重复初始化 */
     }
 
-    backlight_init();
-    backlight_apply(0);             /* keep off until panel is up (preserve s_bl) */
+    backlight_init();               /* 初始化背光 PWM */
+    backlight_apply(0);             /* 先关背光，避免初始化时白屏闪烁(不影响 s_bl 记录值) */
 
-    te_gpio_init();                 /* TE input for tear-free drawing */
-    panel_reset();
-    esp_err_t err = qspi_init();
+    te_gpio_init();                 /* TE 引脚设成输入，用于刷屏同步 */
+    panel_reset();                  /* 通过扩展器复位屏幕 */
+    esp_err_t err = qspi_init();    /* 初始化 QSPI + 面板 + 发初始化命令 + 开显示 */
     if (err != ESP_OK) {
         return err;
     }
 
-    spd2010_set_backlight(s_bl);
+    spd2010_set_backlight(s_bl);    /* 面板就绪后再按记录的亮度开背光 */
     s_ready = true;
 
-    /* Bring up the touch controller (I2C 0x53) and probe it. */
+    /* 初始化触摸芯片(I2C 0x53)并读一次固件版本，确认通信正常 */
     tp_reset();
     tp_read_version();
 
@@ -388,6 +416,7 @@ esp_err_t spd2010_test_pattern(void)
 /* ------------------------------------------------------------------ */
 static i2c_master_dev_handle_t s_tp_dev;
 
+/* 懒加载：第一次用到触摸时，把 0x53 设备挂到共享 I2C 总线上（只建一次） */
 static esp_err_t tp_dev(void)
 {
     if (s_tp_dev != NULL) {
@@ -405,6 +434,7 @@ static esp_err_t tp_dev(void)
     return i2c_master_bus_add_device(bus, &cfg, &s_tp_dev);
 }
 
+/* 读触摸寄存器：触摸芯片用 16 位寄存器地址(先发高字节再发低字节) */
 static esp_err_t tp_read16(uint16_t reg, uint8_t *buf, size_t len)
 {
     if (tp_dev() != ESP_OK) {
@@ -414,6 +444,7 @@ static esp_err_t tp_read16(uint16_t reg, uint8_t *buf, size_t len)
     return i2c_master_transmit_receive(s_tp_dev, addr, 2, buf, len, I2C_BUS_TIMEOUT_MS);
 }
 
+/* 写触摸寄存器：拼成 [高地址, 低地址, 数据...] 一次发送 */
 static esp_err_t tp_write16(uint16_t reg, const uint8_t *data, size_t len)
 {
     if (tp_dev() != ESP_OK) {
@@ -429,6 +460,7 @@ static esp_err_t tp_write16(uint16_t reg, const uint8_t *data, size_t len)
     return i2c_master_transmit(s_tp_dev, b, len + 2, I2C_BUS_TIMEOUT_MS);
 }
 
+/* 复位触摸：TP_RST 接在 TCA9554 扩展器 P1，通过 I2C 扩展器拉低/拉高 */
 static void tp_reset(void)
 {
     tca9554_set_mode(SPD2010_TP_RST_TCA_PIN, false);
@@ -438,6 +470,7 @@ static void tp_reset(void)
     vTaskDelay(pdMS_TO_TICKS(50));
 }
 
+/* 清除触摸中断标志(向寄存器 0x0200 写 1) */
 static void tp_clear_int(void)
 {
     uint8_t d[2] = { 0x01, 0x00 };
@@ -507,7 +540,10 @@ static void tp_drain_hdp(void)
     tp_clear_int();
 }
 
-/* Read AND decode one touch report, mirroring the vendor state machine. */
+/* 读取并解析一次触摸报告。
+ * SPD2010 触摸有个内部状态机：先 bios 阶段、再 cpu 阶段、最后才进入 point(坐标)
+ * 模式。所以调用方需要"连续多次轮询"才能拿到坐标，单次读通常返回无触摸。
+ * 返回 true 表示拿到坐标，写入 x / y / point_num 三个输出参数。 */
 bool spd2010_get_touch(uint16_t *x, uint16_t *y, uint8_t *point_num)
 {
     if (x == NULL || y == NULL || point_num == NULL) {
