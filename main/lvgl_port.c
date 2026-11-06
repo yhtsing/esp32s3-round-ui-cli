@@ -120,16 +120,35 @@ esp_err_t lvgl_port_init(void)
     lvgl_port_lock();
     lv_init();
 
-    /* Draw buffers in internal DMA-capable RAM (SPI DMA can't read PSRAM). */
-    const size_t pixels = SPD2010_LCD_WIDTH * LVGL_BUF_LINES;
-    lv_color_t *buf1 = heap_caps_malloc(pixels * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    lv_color_t *buf2 = heap_caps_malloc(pixels * sizeof(lv_color_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (buf1 == NULL || buf2 == NULL) {
+    /* Draw buffers must live in internal DMA-capable RAM (SPI/QSPI DMA can't
+     * read PSRAM). After BLE + WiFi are enabled, internal DMA RAM is scarce,
+     * so try progressively smaller buffers until allocation succeeds:
+     *   40 lines x2 -> 20 x2 -> 10 x2 -> 10 x1 (single buffer).
+     * Even a single small buffer works, just with more flush calls. */
+    static const int candidate_lines[] = { LVGL_BUF_LINES, 20, 10 };
+    lv_color_t *buf1 = NULL;
+    lv_color_t *buf2 = NULL;
+    size_t pixels = 0;
+
+    for (size_t i = 0; i < sizeof(candidate_lines) / sizeof(candidate_lines[0]); i++) {
+        pixels = (size_t)SPD2010_LCD_WIDTH * candidate_lines[i];
+        size_t bytes = pixels * sizeof(lv_color_t);
+        buf1 = heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (buf1 == NULL) {
+            continue;
+        }
+        buf2 = heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        ESP_LOGW(TAG, "LVGL draw buffers: %d lines x%s",
+                 candidate_lines[i], buf2 ? "2" : "1");
+        break;
+    }
+
+    if (buf1 == NULL) {
         ESP_LOGE(TAG, "no memory for LVGL draw buffers");
-        free(buf1);
-        free(buf2);
+        lvgl_port_unlock();
         return ESP_ERR_NO_MEM;
     }
+    /* buf2 may be NULL -> single buffering (still valid for LVGL). */
     lv_disp_draw_buf_init(&s_disp_buf, buf1, buf2, pixels);
 
     lv_disp_drv_init(&s_disp_drv);

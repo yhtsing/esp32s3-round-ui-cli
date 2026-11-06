@@ -20,13 +20,27 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
+# Allocate NimBLE host memory from external PSRAM first (saves internal RAM).
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+# CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_INTERNAL is not set
 
-# PSRAM
+# PSRAM (8MB Octal). Use it as much as possible for large, non-DMA allocations.
 # Sleep Config
 CONFIG_ESP_SLEEP_PSRAM_LEAKAGE_WORKAROUND=y
 
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_USE_MALLOC=y
+
+# Only allocations <= this size prefer internal RAM; anything larger (e.g. big
+# image/JPEG buffers) is served from PSRAM first. Keep it small so large buffers
+# don't exhaust internal RAM. DMA buffers still use heap_caps_malloc(MALLOC_CAP_DMA).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+# Keep some internal RAM reserved for DMA / internal-only needs.
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+
+# Let WiFi + LWIP allocate their (large) buffers from PSRAM first.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
 # FATFS long filename support (needed for /sdcard paths and file names)
 CONFIG_FATFS_LFN_HEAP=y
@@ -40,8 +54,16 @@ CONFIG_LV_COLOR_16_SWAP=y
 CONFIG_LV_USE_USER_DATA=y
 CONFIG_LV_USE_CHART=y
 CONFIG_LV_USE_PERF_MONITOR=y
-# LVGL heap: widgets demo needs >= 38KB, 48KB recommended
+# Use the standard allocator (malloc/free/realloc). Combined with
+# SPIRAM_USE_MALLOC above, large LVGL allocations (objects, images, JPEG decode
+# buffers) come from PSRAM, relieving internal RAM.
+CONFIG_LV_MEM_CUSTOM=y
+# Size of LVGL's own pool when a custom allocator is NOT used (ignored here).
 CONFIG_LV_MEM_SIZE_KILOBYTES=48
+# JPEG + split-JPG decoder, and stdio FS so LVGL can open /sdcard files.
+CONFIG_LV_USE_SJPG=y
+CONFIG_LV_USE_FS_STDIO=y
+CONFIG_LV_FS_STDIO_LETTER=65
 # Fonts
 CONFIG_LV_FONT_MONTSERRAT_12=y
 CONFIG_LV_FONT_MONTSERRAT_14=y
