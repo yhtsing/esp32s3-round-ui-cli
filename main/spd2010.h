@@ -77,3 +77,11 @@ bool spd2010_get_touch(uint16_t *x, uint16_t *y, uint8_t *point_num);
 
 /** @brief Register the "lcd" CLI command (SPD2010 test). */
 void spd2010_register_commands(void);
+
+/**
+ * @brief Block until the panel's TE (tearing-effect) signal has a rising edge.
+ *        Call once at the start of a frame before updating GRAM to avoid
+ *        tearing. Returns false on timeout (TE not connected/toggling).
+ * @param timeout_ms maximum time to wait
+ */
+bool spd2010_wait_te(uint32_t timeout_ms);

@@ -19,6 +19,7 @@
 #include "commands.h"
 #include "i2c_bus.h"
 #include "tca9554.h"
+#include "lvgl_port.h"
 #include "spd2010.h"
 
 static const char *TAG = "spd2010";
@@ -30,6 +31,51 @@ static uint8_t s_bl = 70;
 /* Touch helpers (defined later). */
 static void tp_reset(void);
 static esp_err_t tp_read_version(void);
+
+/* ------------------------------------------------------------------ */
+/* TE (tearing effect) sync on GPIO18                                  */
+/* ------------------------------------------------------------------ */
+/* The panel already outputs a frame-sync pulse on TE (TEON 0x35 0x00 is
+ * sent during init). We sample it and start drawing right after a rising
+ * edge, so the GRAM updates line up with the panel's refresh and don't
+ * tear. If TE never toggles (e.g. not connected), we time out and draw
+ * anyway. */
+static void te_gpio_init(void)
+{
+    gpio_config_t cfg = {
+        .pin_bit_mask = (1ULL << SPD2010_PIN_TE),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&cfg);
+}
+
+/* Block until a rising edge on TE is seen (or timeout). Returns true if synced. */
+static bool te_wait_rising(uint32_t timeout_ms)
+{
+    TickType_t start = xTaskGetTickCount();
+    /* First ensure we are at the idle-low level, then catch the rising edge. */
+    while (gpio_get_level(SPD2010_PIN_TE) != 0) {
+        if (xTaskGetTickCount() - start > pdMS_TO_TICKS(timeout_ms)) {
+            return false;
+        }
+    }
+    while (gpio_get_level(SPD2010_PIN_TE) == 0) {
+        if (xTaskGetTickCount() - start > pdMS_TO_TICKS(timeout_ms)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Public wrapper so other modules (e.g. the LVGL port) can sync a frame
+ * to the panel's refresh and avoid tearing. */
+bool spd2010_wait_te(uint32_t timeout_ms)
+{
+    return te_wait_rising(timeout_ms);
+}
 
 /* ------------------------------------------------------------------ */
 /* Backlight (LEDK on GPIO5, LEDC PWM)                                 */
@@ -183,6 +229,7 @@ esp_err_t spd2010_init(void)
     backlight_init();
     backlight_apply(0);             /* keep off until panel is up (preserve s_bl) */
 
+    te_gpio_init();                 /* TE input for tear-free drawing */
     panel_reset();
     esp_err_t err = qspi_init();
     if (err != ESP_OK) {
@@ -203,12 +250,41 @@ esp_err_t spd2010_init(void)
 /* ------------------------------------------------------------------ */
 /* Drawing                                                             */
 /* ------------------------------------------------------------------ */
+#define SPD2010_MAX_CHUNK_LINES   128   /* upper bound for one draw chunk */
+
+/* Pick the tallest chunk (in lines) whose RGB565 buffer fits in internal DMA
+ * RAM. Bigger chunks mean fewer CASET/RASET/RAMWR command sequences, so the
+ * full-screen write finishes sooner and is less likely to fall behind the
+ * panel scan (which caused a fixed misaligned line on a single-shot draw). */
+static int pick_chunk_lines(int *out_bytes)
+{
+    int lines = SPD2010_MAX_CHUNK_LINES;
+    if (lines > SPD2010_LCD_HEIGHT) {
+        lines = SPD2010_LCD_HEIGHT;
+    }
+    for (; lines >= 8; lines >>= 1) {
+        size_t bytes = (size_t)SPD2010_LCD_WIDTH * lines * 2;
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) >= bytes) {
+            if (out_bytes) {
+                *out_bytes = (int)bytes;
+            }
+            return lines;
+        }
+    }
+    /* fall back to a small chunk even if it may need fragmentation-free mem */
+    if (out_bytes) {
+        *out_bytes = SPD2010_LCD_WIDTH * 8 * 2;
+    }
+    return 8;
+}
+
 esp_err_t spd2010_fill(uint16_t color)
 {
     if (s_panel == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    const int lines = 16;
+    int bytes = 0;
+    const int lines = pick_chunk_lines(&bytes);
     size_t pixels = (size_t)SPD2010_LCD_WIDTH * lines;
     uint16_t *buf = (uint16_t *)heap_caps_malloc(pixels * 2, MALLOC_CAP_DMA);
     if (buf == NULL) {
@@ -218,14 +294,25 @@ esp_err_t spd2010_fill(uint16_t color)
     for (size_t i = 0; i < pixels; i++) {
         buf[i] = c;
     }
+
+    /* Take the LVGL lock so the background LVGL refresh can't interleave its
+     * own CASET/RASET/RAMWR between our chunks (that mixing left a permanent
+     * misaligned line). Safe/no-op if LVGL isn't initialized. */
+    lvgl_port_lock();
     esp_err_t err = ESP_OK;
+    te_wait_rising(100);
     for (int y = 0; y < SPD2010_LCD_HEIGHT; y += lines) {
+        int y_end = y + lines;
+        if (y_end > SPD2010_LCD_HEIGHT) {
+            y_end = SPD2010_LCD_HEIGHT;   /* clamp last chunk to panel height */
+        }
         err = esp_lcd_panel_draw_bitmap(s_panel, 0, y, SPD2010_LCD_WIDTH,
-                                        y + lines, buf);
+                                        y_end, buf);
         if (err != ESP_OK) {
             break;
         }
     }
+    lvgl_port_unlock();
     free(buf);
     return err;
 }
@@ -252,30 +339,46 @@ esp_err_t spd2010_test_pattern(void)
         band_h = 1;
     }
 
-    const int lines = 16;
+    int bytes = 0;
+    const int lines = pick_chunk_lines(&bytes);
     size_t pixels = (size_t)SPD2010_LCD_WIDTH * lines;
     uint16_t *buf = (uint16_t *)heap_caps_malloc(pixels * 2, MALLOC_CAP_DMA);
     if (buf == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
+    /* Hold the LVGL lock for the whole frame so the background refresh can't
+     * interleave and corrupt the draw (leaves a fixed misaligned line). */
+    lvgl_port_lock();
     esp_err_t err = ESP_OK;
+    te_wait_rising(100);   /* sync frame start to TE to avoid tearing */
     for (int y = 0; y < SPD2010_LCD_HEIGHT; y += lines) {
-        int band = y / band_h;
-        if (band >= bands) {
-            band = bands - 1;
+        int y_end = y + lines;
+        if (y_end > SPD2010_LCD_HEIGHT) {
+            y_end = SPD2010_LCD_HEIGHT;   /* clamp last chunk to panel height */
         }
-        uint16_t color = colors[band];
-        uint16_t c = (uint16_t)((color >> 8) | (color << 8));
-        for (size_t i = 0; i < pixels; i++) {
-            buf[i] = c;
+        /* Color each physical row by its own band so a chunk that straddles a
+         * band boundary is still drawn correctly (previously the whole chunk
+         * used one color -> looked scrambled). */
+        for (int row = y; row < y_end; row++) {
+            int band = row / band_h;
+            if (band >= bands) {
+                band = bands - 1;
+            }
+            uint16_t color = colors[band];
+            uint16_t c = (uint16_t)((color >> 8) | (color << 8)); /* big-endian */
+            uint16_t *rowp = &buf[(row - y) * SPD2010_LCD_WIDTH];
+            for (int x = 0; x < SPD2010_LCD_WIDTH; x++) {
+                rowp[x] = c;
+            }
         }
         err = esp_lcd_panel_draw_bitmap(s_panel, 0, y, SPD2010_LCD_WIDTH,
-                                        y + lines, buf);
+                                        y_end, buf);
         if (err != ESP_OK) {
             break;
         }
     }
+    lvgl_port_unlock();
     free(buf);
     return err;
 }
@@ -498,6 +601,7 @@ static int cmd_lcd(int argc, char **argv)
         printf("  lcd init             initialize display + touch\r\n");
         printf("  lcd fill <0xRRGGBB565-hex>  fill screen with RGB565 color\r\n");
         printf("  lcd pattern          draw a color-bar test pattern\r\n");
+        printf("  lcd te               sample the TE pin (diagnose tearing)\r\n");
         printf("  lcd bl <0-100>       set backlight brightness\r\n");
         printf("  lcd touch            read one touch point\r\n");
         printf("  lcd touchloop [sec]  print touches for a while\r\n");
@@ -543,6 +647,28 @@ static int cmd_lcd(int argc, char **argv)
             return 1;
         }
         printf("lcd: pattern drawn\r\n");
+        return 0;
+    }
+
+    if (strcmp(sub, "te") == 0) {
+        /* Sample the TE pin for ~200ms and report how it behaves. */
+        int highs = 0, lows = 0, edges = 0;
+        int last = gpio_get_level(SPD2010_PIN_TE);
+        int samples = 0;
+        TickType_t start = xTaskGetTickCount();
+        while (xTaskGetTickCount() - start < pdMS_TO_TICKS(200)) {
+            int lv = gpio_get_level(SPD2010_PIN_TE);
+            if (lv) highs++; else lows++;
+            if (lv != last) { edges++; last = lv; }
+            samples++;
+        }
+        printf("lcd: TE(GPIO%d) 200ms: samples=%d high=%d low=%d edges=%d\r\n",
+               SPD2010_PIN_TE, samples, highs, lows, edges);
+        if (edges == 0) {
+            printf("lcd: TE static -> not wired / TEON off / wrong pin\r\n");
+        } else {
+            printf("lcd: TE toggles ~%d Hz\r\n", (edges / 2) * 5);
+        }
         return 0;
     }
 

@@ -62,9 +62,24 @@ static void rounder_cb(lv_disp_drv_t *drv, lv_area_t *area)
 static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
 {
     esp_lcd_panel_handle_t panel = (esp_lcd_panel_handle_t)drv->user_data;
+
+    /* Sync once per frame: wait for TE only on the first flush of a frame so
+     * that GRAM updates align with the panel scan (no tearing). The rest of
+     * the flushes in the same frame are chained after it. */
+    static bool frame_synced;
+    if (!frame_synced) {
+        spd2010_wait_te(20);
+        frame_synced = true;
+    }
+
     esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1,
                               area->x2 + 1, area->y2 + 1, color_map);
     lv_disp_flush_ready(drv);
+
+    /* lv_disp_flush_is_last() must be called AFTER lv_disp_flush_ready(). */
+    if (lv_disp_flush_is_last(drv)) {
+        frame_synced = false;   /* frame finished -> next flush re-syncs */
+    }
 }
 
 static void touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)

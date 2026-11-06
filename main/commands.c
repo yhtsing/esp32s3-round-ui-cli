@@ -81,8 +81,8 @@ static int cmd_heap(int argc, char **argv)
         return 1;
     }
 
-    printf("Free heap          : %" PRIu32 " bytes\r\n", (uint32_t)esp_get_free_heap_size());
-    printf("Free internal heap : %" PRIu32 " bytes\r\n",
+    printf("Free heap(ram+psram) : %" PRIu32 " bytes\r\n", (uint32_t)esp_get_free_heap_size());
+    printf("Free internal heap(ram) : %" PRIu32 " bytes\r\n",
            (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     printf("Largest free block : %" PRIu32 " bytes\r\n",
            (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
