@@ -11,6 +11,7 @@
 #include "qmi8658.h"
 #include "sd_card.h"
 #include "lvgl_port.h"
+#include "wifi.h"
 
 static const char *TAG = "app";
 
@@ -42,6 +43,8 @@ static const app_task_desc_t g_tasks[] = {
       .priority = SD_TASK_PRIORITY, .arg = NULL },
     { .entry = lvgl_start_task, .name = "ui", .stack_size = LVGL_START_TASK_STACK_SIZE,
       .priority = LVGL_START_TASK_PRIORITY, .arg = NULL },
+    { .entry = wifi_task, .name = "wifi", .stack_size = WIFI_TASK_STACK_SIZE,
+      .priority = WIFI_TASK_PRIORITY, .arg = NULL },
 };
 
 void app_main(void)
