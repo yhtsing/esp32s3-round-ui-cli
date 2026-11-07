@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -85,19 +85,5 @@ esp_err_t pcf85063_get_alarm_flag(uint8_t *ctrl2);
 /** @brief Clear the alarm flag (AF) and disable the alarm interrupt. */
 esp_err_t pcf85063_clear_alarm(void);
 
-/**
- * @brief FreeRTOS task entry: configures the INT pin and reports RTC alarm
- *        events (and updates a cached clock) on the console log.
- */
-void pcf85063_task(void *arg);
 
-/** Stack size (bytes) for the RTC task. */
-#define PCF85063_TASK_STACK_SIZE  4096
-/** Priority for the RTC task. */
-#define PCF85063_TASK_PRIORITY    2
 
-/**
- * @brief Register the "rtc" CLI command (get/set/alarm/clear).
- *        Call after the console REPL environment has been created.
- */
-void pcf85063_register_commands(void);

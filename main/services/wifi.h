@@ -1,22 +1,19 @@
-#pragma once
+﻿#pragma once
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include "esp_err.h"
 
 /**
  * @brief WiFi (STA) support for the ESP32-S3 CLI.
  *
  * - Single saved SSID/password stored in NVS (later writes overwrite earlier).
- * - On boot, wifi_task() starts WiFi and auto-connects using the saved
+ * - On boot, the app-layer WiFi task starts WiFi and auto-connects using the saved
  *   credentials (if any).
  * - Managed at runtime via the "wifi" CLI command.
  */
 
-/** Stack size (bytes) for the WiFi startup task. */
-#define WIFI_TASK_STACK_SIZE   (4 * 1024)
-/** Priority for the WiFi startup task. */
-#define WIFI_TASK_PRIORITY     2
 
 /**
  * @brief Initialize WiFi (STA) and connect using saved NVS credentials.
@@ -47,8 +44,15 @@ bool wifi_is_connected(void);
 /** @brief Current IP address string ("" if not connected). */
 const char *wifi_get_ip(void);
 
-/** @brief FreeRTOS task entry: initialize WiFi + auto-connect at boot. */
-void wifi_task(void *arg);
+/** @brief Current connected SSID ("" if not connected). */
+const char *wifi_get_ssid(void);
 
-/** @brief Register the "wifi" CLI command. */
-void wifi_register_commands(void);
+/** @brief Scan and print nearby APs (blocking). */
+void wifi_scan(void);
+
+/** @brief Load the SSID saved in NVS; false if none/empty. */
+bool wifi_get_saved_ssid(char *ssid, size_t len);
+
+/** @brief Erase saved credentials from NVS. */
+esp_err_t wifi_clear_credentials(void);
+

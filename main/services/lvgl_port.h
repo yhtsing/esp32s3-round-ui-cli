@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "esp_err.h"
 #include <stdbool.h>
@@ -19,10 +19,6 @@
 /** Priority for the LVGL handler task. */
 #define LVGL_PORT_TASK_PRIORITY     2
 
-/** Stack size (bytes) for the LVGL startup task. */
-#define LVGL_START_TASK_STACK_SIZE  (6 * 1024)
-/** Priority for the LVGL startup task. */
-#define LVGL_START_TASK_PRIORITY    2
 
 /**
  * @brief FreeRTOS task entry: initialize the LCD + LVGL at startup.
@@ -30,7 +26,6 @@
  * Calls lvgl_port_init() (which spins up its own handler task) and then
  * deletes itself.
  */
-void lvgl_start_task(void *arg);
 
 /**
  * @brief Initialize LVGL and register the display + touch drivers.
@@ -67,5 +62,3 @@ void lvgl_port_show_demo(void);
  */
 void lvgl_port_show_boot(void);
 
-/** @brief Register the "ui" CLI command (LVGL test). */
-void lvgl_port_register_commands(void);

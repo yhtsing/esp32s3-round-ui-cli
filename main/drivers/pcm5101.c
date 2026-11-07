@@ -1,4 +1,18 @@
-﻿#include <stdio.h>
+﻿/*
+ * pcm5101.c - PCM5101A I2S 音频 DAC 驱动
+ * ============================================================================
+ * 通过 I2S 标准（Philips）格式把 PCM 数据发给 DAC 播放：
+ *   - pcm5101_init/deinit   创建/释放 I2S 发送通道
+ *   - pcm5101_write         直接写原始立体声样本（带软件音量）
+ *   - pcm5101_play_tone     生成并播放正弦波测试音
+ *   - pcm5101_play_file     借助 chmorgan/esp-audio-player 异步播放 MP3/WAV
+ *   - pcm5101_stop/is_playing 控制/查询异步播放
+ *
+ * spk 命令在 app/cmd_spk.c。
+ * ============================================================================
+ */
+
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
@@ -9,20 +23,19 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "audio_player.h"
+#include "audio_player.h"   /* chmorgan 音频播放器（解码 MP3/WAV） */
 
-#include "commands.h"
-#include "sd_card.h"
 #include "pcm5101.h"
 
 static const char *TAG = "pcm5101";
 
-static i2s_chan_handle_t s_tx;
-static uint32_t s_rate = PCM5101_SAMPLE_RATE;
-static uint8_t s_volume = 80;
-static bool s_player_ready;
-static volatile bool s_playing;
+static i2s_chan_handle_t s_tx;                     /* I2S 发送通道句柄 */
+static uint32_t s_rate = PCM5101_SAMPLE_RATE;      /* 当前采样率 */
+static uint8_t  s_volume = 80;                     /* 软件音量 0..100 */
+static bool     s_player_ready;                    /* 播放器是否已初始化 */
+static volatile bool s_playing;                    /* 是否正在异步播放 */
 
+/* 初始化 I2S 发送通道（可指定采样率；相同速率重复调用直接返回）。 */
 esp_err_t pcm5101_init(uint32_t sample_rate)
 {
     if (s_tx != NULL) {
@@ -82,6 +95,7 @@ esp_err_t pcm5101_init(uint32_t sample_rate)
     return ESP_OK;
 }
 
+/* 关闭并释放 I2S 发送通道。 */
 esp_err_t pcm5101_deinit(void)
 {
     if (s_tx == NULL) {
@@ -93,6 +107,7 @@ esp_err_t pcm5101_deinit(void)
     return ESP_OK;
 }
 
+/* 设置软件音量（0..100，超过 100 按 100 处理）。 */
 void pcm5101_set_volume(uint8_t volume)
 {
     if (volume > 100) {
@@ -101,17 +116,22 @@ void pcm5101_set_volume(uint8_t volume)
     s_volume = volume;
 }
 
+/* 读取当前软件音量。 */
 uint8_t pcm5101_get_volume(void)
 {
     return s_volume;
 }
 
+/*
+ * 写一段交错立体声 16 位 PCM（L,R,L,R...）。
+ * 音量作用在临时缓冲上，避免修改调用者的数据。
+ */
 esp_err_t pcm5101_write(const int16_t *samples, size_t count, uint32_t timeout_ms)
 {
     if (s_tx == NULL || samples == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    /* Apply volume into a temp buffer (avoid modifying caller data). */
+    /* 先把音量乘到临时缓冲，避免改动调用者数据。 */
     size_t bytes = count * sizeof(int16_t);
     int16_t *tmp = (int16_t *)malloc(bytes);
     if (tmp == NULL) {
@@ -128,6 +148,7 @@ esp_err_t pcm5101_write(const int16_t *samples, size_t count, uint32_t timeout_m
     return err;
 }
 
+/* 生成指定频率/时长的正弦波并播放（用于测试喇叭）。 */
 esp_err_t pcm5101_play_tone(uint32_t freq_hz, uint32_t duration_ms)
 {
     if (s_tx == NULL) {
@@ -274,7 +295,7 @@ static esp_err_t player_ensure_init(void)
 }
 
 /* Start async playback of an MP3/WAV file. Returns immediately. */
-static esp_err_t player_play_file(const char *path)
+esp_err_t pcm5101_play_file(const char *path)
 {
     esp_err_t err = player_ensure_init();
     if (err != ESP_OK) {
@@ -296,11 +317,13 @@ static esp_err_t player_play_file(const char *path)
     return ESP_OK;
 }
 
+/* 是否正在异步播放。 */
 bool pcm5101_is_playing(void)
 {
     return s_playing;
 }
 
+/* 停止当前异步播放。 */
 esp_err_t pcm5101_stop(void)
 {
     if (!s_player_ready) {
@@ -324,10 +347,10 @@ static uint32_t rd_le32(const uint8_t *p)
 }
 
 /*
- * Play a PCM WAV file from the SD card.
- * Supports 16-bit PCM, mono or stereo (mono is duplicated to both channels).
+ * 手写的 WAV 播放示例（保留参考，当前未被调用）。
+ * 支持 16 位 PCM、单声道或立体声（单声道会复制到两个声道）。
  */
-static esp_err_t play_wav(const char *path)
+static esp_err_t __attribute__((unused)) play_wav(const char *path)
 {
     FILE *f = fopen(path, "rb");
     if (f == NULL) {
@@ -426,120 +449,4 @@ static esp_err_t play_wav(const char *path)
     return ESP_OK;
 }
 
-/* ------------------------------------------------------------------ */
-/* spk <init|deinit|vol|tone|play> test command                      */
-/* ------------------------------------------------------------------ */
-static int cmd_spk(int argc, char **argv)
-{
-    if (argc < 2) {
-        printf("Usage: spk <cmd>\r\n");
-        printf("  spk init              initialize I2S DAC (44100 Hz)\r\n");
-        printf("  spk deinit            release I2S DAC\r\n");
-        printf("  spk vol <0-100>       set software volume\r\n");
-        printf("  spk tone <hz> [ms]    play a sine tone (default 1000 ms)\r\n");
-        printf("  spk play <path>       play MP3/WAV from SD (async)\r\n");
-        printf("  spk stop              stop the current playback\r\n");
-        printf("  spk status            show playback state\r\n");
-        return 1;
-    }
-
-    const char *sub = argv[1];
-
-    if (strcmp(sub, "init") == 0) {
-        if (pcm5101_init(PCM5101_SAMPLE_RATE) != ESP_OK) {
-            printf("spk: init failed\r\n");
-            return 1;
-        }
-        printf("spk: init ok\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "deinit") == 0) {
-        pcm5101_deinit();
-        printf("spk: deinit ok\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "vol") == 0) {
-        if (argc < 3) {
-            printf("Usage: spk vol <0-100>\r\n");
-            return 1;
-        }
-        int v = atoi(argv[2]);
-        if (v < 0 || v > 100) {
-            printf("spk: volume must be 0..100\r\n");
-            return 1;
-        }
-        pcm5101_set_volume((uint8_t)v);
-        printf("spk: volume = %d\r\n", pcm5101_get_volume());
-        return 0;
-    }
-
-    if (strcmp(sub, "tone") == 0) {
-        if (argc < 3) {
-            printf("Usage: spk tone <hz> [ms]\r\n");
-            return 1;
-        }
-        uint32_t hz = (uint32_t)atoi(argv[2]);
-        uint32_t ms = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 1000;
-        if (pcm5101_init(PCM5101_SAMPLE_RATE) != ESP_OK) {
-            printf("spk: init failed\r\n");
-            return 1;
-        }
-        printf("spk: playing %lu Hz for %lu ms\r\n", (unsigned long)hz, (unsigned long)ms);
-        if (pcm5101_play_tone(hz, ms) != ESP_OK) {
-            printf("spk: tone failed\r\n");
-            return 1;
-        }
-        printf("spk: done\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "play") == 0) {
-        if (argc < 3) {
-            printf("Usage: spk play <path>\r\n");
-            printf("  e.g. spk play /sdcard/song.mp3\r\n");
-            return 1;
-        }
-        if (!sd_card_present()) {
-            printf("spk: no SD card inserted\r\n");
-            return 1;
-        }
-        if (!sd_is_mounted() && sd_init() != ESP_OK) {
-            printf("spk: failed to mount SD card\r\n");
-            return 1;
-        }
-        if (player_play_file(argv[2]) != ESP_OK) {
-            printf("spk: playback failed\r\n");
-            return 1;
-        }
-        printf("spk: playing %s (use 'spk stop' to stop)\r\n", argv[2]);
-        return 0;
-    }
-
-    if (strcmp(sub, "stop") == 0) {
-        pcm5101_stop();
-        printf("spk: stopped\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "status") == 0) {
-        printf("spk: %s\r\n", pcm5101_is_playing() ? "playing" : "idle");
-        return 0;
-    }
-
-    printf("Unknown spk subcommand '%s' (use init|deinit|vol|tone|play|stop|status)\r\n", sub);
-    return 1;
-}
-
-static const cli_cmd_desc_t pcm5101_commands[] = {
-    { "spk", "PCM5101A DAC: init|deinit|vol <0-100>|tone <hz> [ms]|play <path>|stop|status",
-      cmd_spk, NULL, 0 },
-};
-
-void pcm5101_register_commands(void)
-{
-    cli_register_commands(pcm5101_commands,
-                          sizeof(pcm5101_commands) / sizeof(pcm5101_commands[0]));
-}
 

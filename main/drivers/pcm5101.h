@@ -2,7 +2,9 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include "esp_err.h"
+#include "driver/i2s_std.h"
 
 /**
  * @brief PCM5101A I2S DAC driver (no control interface, I2S std TX only).
@@ -51,5 +53,5 @@ bool pcm5101_is_playing(void);
 /** @brief Stop the current async playback. */
 esp_err_t pcm5101_stop(void);
 
-/** @brief Register the "spk" CLI command (PCM5101 test). */
-void pcm5101_register_commands(void);
+/** @brief Start async playback of an MP3/WAV file (returns immediately). */
+esp_err_t pcm5101_play_file(const char *path);

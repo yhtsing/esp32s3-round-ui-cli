@@ -1,17 +1,21 @@
+/*
+ * cli.h - CLI 任务接口
+ * ============================================================================
+ * 只定义 CLI 初始化任务的栈/优先级和入口函数。
+ * 任务实现见 framework/cli.c。
+ * ============================================================================
+ */
 #pragma once
 
-/** Stack size (bytes) for the CLI task. */
+/** CLI 任务栈大小（字节）。命令处理也在这个任务里跑，需要留足空间。 */
 #define CLI_TASK_STACK_SIZE  (8 * 1024)
-/** Priority for the CLI task. */
+/** CLI 任务优先级。 */
 #define CLI_TASK_PRIORITY    2
 
 /**
- * @brief CLI task entry: brings up the console REPL and runs it.
+ * CLI 任务入口：创建控制台 REPL 环境、注册所有命令、启动 REPL。
  *
- * Creates the console REPL environment (which initializes esp_console and
- * registers the built-in 'help' command), registers the system commands and
- * every module's command table, then starts the REPL. The REPL loop itself
- * runs in the console component's own internal task, so this setup task
- * deletes itself.
+ * REPL 循环在 esp_console 组件自己的任务里运行，所以本初始化任务
+ * 完成后会删除自己。
  */
 void cli_task(void *arg);

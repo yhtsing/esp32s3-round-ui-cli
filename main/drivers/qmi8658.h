@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <stdint.h>
 #include "esp_err.h"
@@ -126,19 +126,20 @@ esp_err_t qmi8658_sensor_off(void);
 /** @brief Whether the sensors are currently enabled. */
 bool qmi8658_sensor_is_on(void);
 
-/** @brief Register the "imu" CLI command (QMI8658 test). */
-void qmi8658_register_commands(void);
 
 /* -------------------------------------------------------------------------
  * Interrupts
  *
  * INT1/INT2 are wired to the TCA9554 expander (see QMI8658_INT1/2_TCA_PIN).
  * Because they are not on ESP32 GPIOs, the driver polls them through the
- * expander from qmi8658_task().
+ * expander from the app-layer IMU task.
  * ------------------------------------------------------------------------- */
 
 /** @brief Enable the data-ready interrupt output on INT1 and/or INT2. */
 esp_err_t qmi8658_enable_int(bool int1, bool int2);
+
+/** @brief Whether the INT1/INT2 output is currently enabled. */
+bool qmi8658_int_is_enabled(void);
 
 /** @brief Read STATUS1 (activity/wake events) and STATUS_INT. */
 esp_err_t qmi8658_read_status(uint8_t *status_int, uint8_t *status1);
@@ -158,14 +159,3 @@ esp_err_t qmi8658_config_activity(void);
 
 /** @brief Read the TAP_STATUS register (tap type in the low 2 bits). */
 esp_err_t qmi8658_read_tap_status(uint8_t *tap_status);
-
-/** Stack size (bytes) for the IMU interrupt-poll task. */
-#define QMI8658_TASK_STACK_SIZE  4096
-/** Priority for the IMU interrupt-poll task. */
-#define QMI8658_TASK_PRIORITY    2
-
-/**
- * @brief FreeRTOS task: polls the INT1/INT2 lines through the TCA9554 and
- *        reports data-ready / activity events on the console log.
- */
-void qmi8658_task(void *arg);

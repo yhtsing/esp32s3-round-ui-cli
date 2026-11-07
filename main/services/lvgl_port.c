@@ -11,7 +11,8 @@
  *       （例如 lcd 命令、ui 命令）都必须用 lvgl_port_lock()/unlock() 包住，
  *       否则会和后台刷新任务同时改 LVGL 内部数据 -> 崩溃或错乱。
  *
- * 本文件还提供 "ui" 串口命令（init/boot/demo）和开机启动任务 lvgl_start_task。
+ * 说明：本文件只做移植层，不含串口命令和任务入口。
+ *       "ui" 命令和开机启动任务 lvgl_start_task 已移到 app/cmd_ui.c。
  * ============================================================================
  */
 
@@ -30,7 +31,6 @@
 #include "esp_lcd_panel_ops.h"
 
 #include "spd2010.h"
-#include "commands.h"
 #include "lvgl_port.h"
 
 static const char *TAG = "lvgl_port";
@@ -280,78 +280,4 @@ void lvgl_port_show_boot(void)
     lvgl_port_unlock();
 
     ESP_LOGI(TAG, "boot screen drawn");
-}
-
-/* ------------------------------------------------------------------ */
-/* ui <init|demo> test command                                        */
-/* ------------------------------------------------------------------ */
-static int cmd_ui(int argc, char **argv)
-{
-    if (argc < 2) {
-        printf("Usage: ui <cmd>\r\n");
-        printf("  ui init   initialize LVGL + display + touch\r\n");
-        printf("  ui boot   show the boot/home screen\r\n");
-        printf("  ui demo   run the LVGL widgets demo\r\n");
-        return 1;
-    }
-
-    const char *sub = argv[1];
-
-    if (strcmp(sub, "init") == 0) {
-        if (lvgl_port_init() != ESP_OK) {
-            printf("ui: init failed\r\n");
-            return 1;
-        }
-        printf("ui: LVGL init ok\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "boot") == 0) {
-        if (lvgl_port_init() != ESP_OK) {
-            printf("ui: init failed\r\n");
-            return 1;
-        }
-        lvgl_port_show_boot();
-        printf("ui: boot screen shown\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "demo") == 0) {
-        if (lvgl_port_init() != ESP_OK) {
-            printf("ui: init failed\r\n");
-            return 1;
-        }
-        lvgl_port_show_demo();
-        printf("ui: widgets demo started\r\n");
-        return 0;
-    }
-
-    printf("Unknown ui subcommand '%s' (use init|demo)\r\n", sub);
-    return 1;
-}
-
-static const cli_cmd_desc_t lvgl_port_commands[] = {
-    { "ui", "LVGL: init | boot | demo", cmd_ui, NULL, 0 },
-};
-
-void lvgl_port_register_commands(void)
-{
-    cli_register_commands(lvgl_port_commands,
-                          sizeof(lvgl_port_commands) / sizeof(lvgl_port_commands[0]));
-}
-
-/* ------------------------------------------------------------------ */
-/* Startup task: bring up LCD + LVGL at boot                          */
-/* ------------------------------------------------------------------ */
-/* 开机任务入口：初始化 LCD + LVGL，画出开机界面，然后自删(刷新在后台任务里持续运行) */
-void lvgl_start_task(void *arg)
-{
-    if (lvgl_port_init() != ESP_OK) {
-        ESP_LOGE(TAG, "startup init failed");
-        vTaskDelete(NULL);
-        return;
-    }
-    lvgl_port_show_boot();
-    ESP_LOGI(TAG, "LCD + LVGL initialized at startup");
-    vTaskDelete(NULL);
 }

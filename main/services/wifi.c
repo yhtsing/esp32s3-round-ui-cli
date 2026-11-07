@@ -6,7 +6,9 @@
  *   2. 连接指定的 WiFi（SSID + 密码），并可保存到 NVS（掉电不丢）
  *   3. 开机时自动读取 NVS 里保存的 SSID/密码并连接
  *   4. 扫描周围的 WiFi 热点
- *   5. 通过 "wifi" 命令在串口终端里控制以上功能
+ *
+ * 分层说明：本文件只提供 WiFi 服务接口；"wifi" 命令和开机启动任务
+ *          已移到 app/cmd_wifi.c。
  *
  * 几个重要概念（新手先读）：
  *   - STA 模式：设备像手机一样去"连接"一个路由器（AP）。
@@ -33,7 +35,6 @@
 #include "freertos/task.h"
 #include "freertos/event_groups.h"  /* 事件组：用 bit 表示"已连接/失败"等状态 */
 
-#include "commands.h"     /* 本项目的 CLI 注册框架 */
 #include "wifi.h"         /* 本模块对外接口 */
 
 /* 日志打印时的标签，日志会显示为 "wifi: ..." */
@@ -426,18 +427,6 @@ esp_err_t wifi_init_and_connect(void)
     return wifi_connect(ssid, pwd, false);
 }
 
-/*
- * 开机任务入口（由 main.c 的任务表在开机时创建）。
- * 做完初始化+自动连接后，任务自己删除（因为连接在后台异步进行，不需要这个任务常驻）。
- */
-void wifi_task(void *arg)
-{
-    if (wifi_init_and_connect() != ESP_OK) {
-        ESP_LOGE(TAG, "WiFi init/connect failed");
-    }
-    vTaskDelete(NULL);   /* 删除自己，释放这个任务 */
-}
-
 /* ===========================================================================
  * 第六部分：扫描周围 WiFi
  * =========================================================================== */
@@ -493,94 +482,30 @@ static void wifi_do_scan(void)
     esp_wifi_clear_ap_list(); /* 清空驱动内部的扫描结果缓存 */
 }
 
-/* ===========================================================================
- * 第七部分："wifi" 命令处理
- * ---------------------------------------------------------------------------
- * 在串口终端输入 "wifi xxx" 时，会调用到这里。
- * 根据第二个参数（子命令）执行不同功能。
- * =========================================================================== */
-static int cmd_wifi(int argc, char **argv)
+/* 公共包装：供 app 层 "wifi" 命令调用。 */
+void wifi_scan(void)
 {
-    /* 没有参数时打印用法 */
-    if (argc < 2) {
-        printf("Usage: wifi <cmd>\r\n");
-        printf("  wifi sta <ssid> <pwd>  connect and save for next boot\r\n");
-        printf("  wifi scan              scan nearby APs\r\n");
-        printf("  wifi status            show connection state / IP\r\n");
-        printf("  wifi off               disconnect and stop WiFi\r\n");
-        printf("  wifi clear             erase saved credentials\r\n");
-        return 1;
-    }
-
-    const char *sub = argv[1];   /* 子命令，例如 "sta"/"scan" */
-
-    /* wifi sta <ssid> <pwd>：连接并保存 */
-    if (strcmp(sub, "sta") == 0) {
-        if (argc < 4) {   /* 需要 ssid 和 pwd 两个参数 */
-            printf("Usage: wifi sta <ssid> <pwd>\r\n");
-            return 1;
-        }
-        esp_err_t err = wifi_connect(argv[2], argv[3], true);  /* save=true 保存到 NVS */
-        if (err != ESP_OK) {
-            printf("wifi: connect failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("wifi: connecting to \"%s\" (saved)\r\n", argv[2]);
-        return 0;
-    }
-
-    /* wifi scan：扫描周围热点 */
-    if (strcmp(sub, "scan") == 0) {
-        wifi_do_scan();
-        return 0;
-    }
-
-    /* wifi status：显示当前连接状态、IP、以及 NVS 里保存的 SSID */
-    if (strcmp(sub, "status") == 0) {
-        printf("wifi: %s\r\n", s_connected ? "connected" : "disconnected");
-        if (s_connected) {
-            printf("  SSID = %s\r\n", s_cur_ssid);
-            printf("  IP   = %s\r\n", s_ip);
-        }
-        char ssid[33] = {0}, pwd[65] = {0};
-        if (nvs_load_credentials(ssid, sizeof(ssid), pwd, sizeof(pwd)) == ESP_OK) {
-            printf("  saved SSID = %s\r\n", ssid);
-        } else {
-            printf("  saved SSID = (none)\r\n");
-        }
-        return 0;
-    }
-
-    /* wifi off：断开连接 */
-    if (strcmp(sub, "off") == 0) {
-        wifi_disconnect();
-        printf("wifi: disconnected\r\n");
-        return 0;
-    }
-
-    /* wifi clear：删除 NVS 里保存的账号密码 */
-    if (strcmp(sub, "clear") == 0) {
-        if (nvs_clear_credentials() == ESP_OK) {
-            printf("wifi: saved credentials cleared\r\n");
-        } else {
-            printf("wifi: failed to clear credentials\r\n");
-        }
-        return 0;
-    }
-
-    /* 都不匹配，提示未知子命令 */
-    printf("Unknown wifi subcommand '%s' (use sta|scan|status|off|clear)\r\n", sub);
-    return 1;
+    wifi_do_scan();
 }
 
-/* 命令表：把 "wifi" 命令登记到本项目的 CLI 框架里 */
-static const cli_cmd_desc_t wifi_commands[] = {
-    { "wifi", "WiFi: sta <ssid> <pwd>|scan|status|off|clear", cmd_wifi, NULL, 0 },
-};
-
-/* 供 cli.c 调用：注册 wifi 命令 */
-void wifi_register_commands(void)
+/* 读取 NVS 中保存的 SSID；没有则返回 false。 */
+bool wifi_get_saved_ssid(char *ssid, size_t len)
 {
-    cli_register_commands(wifi_commands,
-                          sizeof(wifi_commands) / sizeof(wifi_commands[0]));
+    char pwd[65] = {0};
+    if (nvs_load_credentials(ssid, len, pwd, sizeof(pwd)) != ESP_OK) {
+        return false;
+    }
+    return ssid[0] != '\0';
+}
+
+/* 删除 NVS 中保存的账号密码。 */
+esp_err_t wifi_clear_credentials(void)
+{
+    return nvs_clear_credentials();
+}
+
+/* 当前连接的 SSID（未连接时是空字符串）。 */
+const char *wifi_get_ssid(void)
+{
+    return s_cur_ssid;
 }

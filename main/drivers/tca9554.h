@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -49,5 +49,3 @@ esp_err_t tca9554_read_input(uint8_t *val);
 /** @brief Read one pin (1..8) input level. */
 esp_err_t tca9554_get_level(uint8_t pin, bool *level);
 
-/** @brief Register the "exio" CLI command (TCA9554 test). */
-void tca9554_register_commands(void);

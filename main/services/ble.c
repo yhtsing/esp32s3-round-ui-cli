@@ -7,7 +7,8 @@
  *   3. 提供两个 GATT 服务供手机连接后读写：
  *        - 心率服务(标准 UUID 0x180D)：手机读取心率，也可开启通知
  *        - 自定义服务(128-bit UUID)：一个"读"特征 + 一个"写"特征
- *   4. 通过串口终端里的 "ble" 命令控制以上功能
+ *
+ * 分层说明：本文件只提供 BLE 服务接口；"ble" 命令已移到 app/cmd_ble.c。
  *
  * 几个重要概念（新手先读）：
  *   - BLE：低功耗蓝牙。ESP32-S3 只支持 BLE，不支持经典蓝牙。
@@ -40,7 +41,6 @@
 #include "services/gap/ble_svc_gap.h"     /* GAP 服务（设备名等） */
 #include "services/gatt/ble_svc_gatt.h"   /* GATT 服务基础 */
 
-#include "commands.h"     /* 本项目的 CLI 注册框架 */
 #include "ble.h"          /* 本模块对外接口 */
 
 /* 日志标签，日志会显示成 "ble: ..." */
@@ -509,120 +509,19 @@ static bool ble_read_addr(uint8_t addr[6])
     return true;
 }
 
-/* ===========================================================================
- * 第六部分："ble" 命令处理
- * ---------------------------------------------------------------------------
- * 串口终端输入 "ble xxx" 时进入这里，按第二个参数(子命令)分发。
- * =========================================================================== */
-static int cmd_ble(int argc, char **argv)
+/* 公共状态读取接口：供 app 层 "ble" 命令显示当前数值。 */
+uint8_t ble_get_heart_rate(void)
 {
-    /* 没参数 → 打印用法 */
-    if (argc < 2) {
-        printf("Usage: ble <cmd>\r\n");
-        printf("  ble on          start BLE (advertising + GATT server)\r\n");
-        printf("  ble off         stop BLE\r\n");
-        printf("  ble status      show BLE state\r\n");
-        printf("  ble addr        show BLE device name and address\r\n");
-        printf("  ble hr <bpm>    set heart-rate value\r\n");
-        printf("  ble set <value> set custom read characteristic value\r\n");
-        printf("  ble get         show last value written by the phone\r\n");
-        return 1;
-    }
-
-    const char *sub = argv[1];   /* 子命令 */
-
-    /* ble addr：显示设备名和 BLE 地址 */
-    if (strcmp(sub, "addr") == 0) {
-        printf("ble: name = \"%s\"\r\n", BLE_DEVICE_NAME);
-        uint8_t addr[6];
-        if (ble_read_addr(addr)) {
-            /* 地址按"高位在前"打印，和手机 App 显示的顺序一致 */
-            printf("ble: address = %02X:%02X:%02X:%02X:%02X:%02X\r\n",
-                   addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
-        } else if (!s_running) {
-            printf("ble: address not available (BLE stopped; run 'ble on')\r\n");
-        } else {
-            printf("ble: address not available (stack not synced yet)\r\n");
-        }
-        return 0;
-    }
-
-    /* ble on：启动 BLE */
-    if (strcmp(sub, "on") == 0) {
-        esp_err_t err = ble_start();
-        if (err != ESP_OK) {
-            printf("ble: start failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("ble: started, advertising as \"%s\"\r\n", BLE_DEVICE_NAME);
-        return 0;
-    }
-
-    /* ble off：停止 BLE */
-    if (strcmp(sub, "off") == 0) {
-        ble_stop();
-        printf("ble: stopped\r\n");
-        return 0;
-    }
-
-    /* ble status：显示运行状态和当前各特征值 */
-    if (strcmp(sub, "status") == 0) {
-        printf("ble: %s\r\n", ble_is_running() ? "running" : "stopped");
-        printf("  heart rate = %u bpm\r\n", s_heart_rate);
-        printf("  custom read = %lu\r\n", (unsigned long)s_custom_value);
-        printf("  custom write(last) = %lu\r\n", (unsigned long)s_custom_write);
-        return 0;
-    }
-
-    /* ble hr <bpm>：设置心率值（0..255） */
-    if (strcmp(sub, "hr") == 0) {
-        if (argc < 3) {
-            printf("Usage: ble hr <bpm>\r\n");
-            return 1;
-        }
-        int v = atoi(argv[2]);
-        if (v < 0 || v > 255) {
-            printf("ble: bpm must be 0..255\r\n");
-            return 1;
-        }
-        ble_set_heart_rate((uint8_t)v);
-        printf("ble: heart rate = %d bpm\r\n", v);
-        return 0;
-    }
-
-    /* ble set <value>：设置自定义读特征的值（支持 0x 十六进制） */
-    if (strcmp(sub, "set") == 0) {
-        if (argc < 3) {
-            printf("Usage: ble set <value>\r\n");
-            return 1;
-        }
-        uint32_t v = (uint32_t)strtoul(argv[2], NULL, 0);
-        ble_set_custom_value(v);
-        printf("ble: custom read = %lu\r\n", (unsigned long)v);
-        return 0;
-    }
-
-    /* ble get：查看手机最后写入自定义写特征的值 */
-    if (strcmp(sub, "get") == 0) {
-        printf("ble: last custom write = %lu (0x%08lx)\r\n",
-               (unsigned long)ble_get_custom_write(),
-               (unsigned long)ble_get_custom_write());
-        return 0;
-    }
-
-    /* 都不匹配 */
-    printf("Unknown ble subcommand '%s' (use on|off|status|hr|set|get)\r\n", sub);
-    return 1;
+    return s_heart_rate;
 }
 
-/* 命令表：把 "ble" 命令登记到本项目的 CLI 框架 */
-static const cli_cmd_desc_t ble_commands[] = {
-    { "ble", "BLE: on|off|status|addr|hr <bpm>|set <value>|get", cmd_ble, NULL, 0 },
-};
-
-/* 供 cli.c 调用：注册 ble 命令 */
-void ble_register_commands(void)
+uint32_t ble_get_custom_value(void)
 {
-    cli_register_commands(ble_commands,
-                          sizeof(ble_commands) / sizeof(ble_commands[0]));
+    return s_custom_value;
+}
+
+/* 复制本机 BLE 地址（6 字节）；未启动/未同步时返回 false。 */
+bool ble_get_addr(uint8_t addr[6])
+{
+    return ble_read_addr(addr);
 }

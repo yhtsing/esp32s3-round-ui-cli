@@ -42,5 +42,11 @@ void ble_set_custom_value(uint32_t value);
 /** @brief Latest value written by the phone to the custom write characteristic. */
 uint32_t ble_get_custom_write(void);
 
-/** @brief Register the "ble" CLI command (on|off|status). */
-void ble_register_commands(void);
+/** @brief Current heart-rate value (bpm). */
+uint8_t ble_get_heart_rate(void);
+
+/** @brief Current custom read characteristic value. */
+uint32_t ble_get_custom_value(void);
+
+/** @brief Copy the local BLE address (6 bytes); false if unavailable. */
+bool ble_get_addr(uint8_t addr[6]);

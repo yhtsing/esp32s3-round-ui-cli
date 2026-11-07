@@ -1,3 +1,19 @@
+﻿/*
+ * qmi8658.c - QMI8658C 六轴 IMU 驱动（加速度 + 陀螺仪）
+ * ============================================================================
+ * 通过 I2C 访问，提供：
+ *   - 初始化/软复位、读 WHO_AM_I
+ *   - 读加速度（g）/陀螺仪（dps）/温度（C），以及原始计数
+ *   - 传感器开关、中断输出开关
+ *   - 配置活动检测（any-motion + tap）
+ *
+ * 中断轮询任务和 imu 命令在 app/cmd_imu.c。
+ *
+ * 量程/换算：本驱动默认加速度 ±4g、陀螺仪 ±64dps，
+ * 换算系数在初始化时算出（s_acc_lsb / s_gyro_lsb）。
+ * ============================================================================
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,14 +23,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "commands.h"
 #include "i2c_bus.h"
-#include "tca9554.h"
 #include "qmi8658.h"
 
 static const char *TAG = "qmi8658";
 
-/* CTRL2/CTRL3 field masks & offsets */
+/* CTRL2/CTRL3 里 ODR/量程字段的掩码和位移 */
 #define ACC_ODR_MASK     0x0F
 #define GYRO_ODR_MASK    0x0F
 #define ACC_SCALE_MASK   0x70
@@ -456,7 +470,16 @@ esp_err_t qmi8658_enable_int(bool int1, bool int2)
     } else {
         ctrl1 &= (uint8_t)~QMI8658_CTRL1_INT2_EN;
     }
-    return qmi_write_reg(QMI8658_CTRL1, ctrl1);
+    err = qmi_write_reg(QMI8658_CTRL1, ctrl1);
+    if (err == ESP_OK) {
+        s_int_enabled = (int1 || int2);
+    }
+    return err;
+}
+
+bool qmi8658_int_is_enabled(void)
+{
+    return s_int_enabled;
 }
 
 esp_err_t qmi8658_read_status(uint8_t *status_int, uint8_t *status1)
@@ -477,279 +500,3 @@ esp_err_t qmi8658_read_status(uint8_t *status_int, uint8_t *status1)
     return ESP_OK;
 }
 
-/*
- * IMU interrupt poll task.
- *
- * INT1/INT2 are wired to the TCA9554PWR expander (P4/P3), not to ESP32 GPIOs,
- * so the lines cannot be used as a hardware interrupt source. The expander is
- * polled instead; when a line goes low (active-low) the corresponding QMI8658
- * status registers are read and the event is logged.
- */
-void qmi8658_task(void *arg)
-{
-    /* Configure the two expander pins as inputs. */
-    tca9554_set_mode(QMI8658_INT1_TCA_PIN, true);
-    tca9554_set_mode(QMI8658_INT2_TCA_PIN, true);
-
-    /* Bring the sensor up and configure activity detection (any-motion + tap).
-     * Data-ready routing is disabled in init(), so INT only fires on activity. */
-    esp_err_t err = qmi8658_init();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "init failed: %s", esp_err_to_name(err));
-    }
-    err = qmi8658_config_activity();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "config activity failed: %s", esp_err_to_name(err));
-    }
-    err = qmi8658_enable_int(true, true);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "enable INT failed: %s", esp_err_to_name(err));
-    }
-    s_int_enabled = (err == ESP_OK);
-
-    /* Print the resulting IMU / interrupt state. */
-    uint8_t who = 0, ctrl1 = 0, ctrl7 = 0, ctrl8 = 0, status_int = 0;
-    qmi8658_whoami(&who);
-    qmi_read_reg(QMI8658_CTRL1, &ctrl1);
-    qmi_read_reg(QMI8658_CTRL7, &ctrl7);
-    qmi_read_reg(QMI8658_CTRL8, &ctrl8);
-    qmi_read_reg(QMI8658_STATUSINT, &status_int);
-    ESP_LOGI(TAG, "IMU ready: WHO_AM_I=0x%02X", who);
-    ESP_LOGI(TAG, "  sensors=%s  INT1=%s INT2=%s",
-             s_sensor_on ? "ON" : "OFF",
-             (ctrl1 & QMI8658_CTRL1_INT1_EN) ? "on" : "off",
-             (ctrl1 & QMI8658_CTRL1_INT2_EN) ? "on" : "off");
-    ESP_LOGI(TAG, "  CTRL7=0x%02X (DRDY %s)  CTRL8=0x%02X  STATUS_INT=0x%02X",
-             ctrl7, (ctrl7 & QMI8658_CTRL7_DRDY_OFF) ? "off" : "on",
-             ctrl8, status_int);
-    ESP_LOGI(TAG, "  activity detection on INT1=P%d INT2=P%d (via TCA9554)",
-             QMI8658_INT1_TCA_PIN, QMI8658_INT2_TCA_PIN);
-
-    /* STATUS1 event bits are latched and may stay set for many polls, so we
-     * only report the rising edge of each bit (plus a tap cooldown) instead of
-     * logging on every poll. */
-    uint8_t last_s1 = 0;
-    uint32_t last_tap_ms = 0;
-    TickType_t now_ticks = xTaskGetTickCount();
-
-    while (1) {
-        /* Nothing to do when interrupts are off or sensors are powered down. */
-        if (!s_int_enabled || !s_sensor_on) {
-            last_s1 = 0;
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
-        }
-
-        bool lvl1 = true, lvl2 = true;
-        tca9554_get_level(QMI8658_INT1_TCA_PIN, &lvl1);
-        tca9554_get_level(QMI8658_INT2_TCA_PIN, &lvl2);
-
-        uint8_t sint = 0, s1 = 0;
-        if (qmi8658_read_status(&sint, &s1) != ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-            continue;
-        }
-
-        uint8_t rising = s1 & (uint8_t)~last_s1;  /* bits newly set since last poll */
-
-        if (rising & QMI8658_EVT_TAP) {
-            /* Read TAP_STATUS to both get the tap type and clear the flag.
-             * IMPORTANT: only report when the type is a valid SINGLE/DOUBLE.
-             * STATUS1's tap bit can re-assert spuriously while TAP_STATUS
-             * reports NONE (0) — treating that as a tap caused endless
-             * "tap detected" spam. */
-            uint8_t tap = 0;
-            uint8_t type = 0;
-            if (qmi8658_read_tap_status(&tap) == ESP_OK) {
-                type = tap & QMI8658_TAP_TYPE_MASK;
-            }
-            now_ticks = xTaskGetTickCount();
-            bool cooldown = (now_ticks - last_tap_ms) < pdMS_TO_TICKS(500);
-            if ((type == QMI8658_TAP_TYPE_SINGLE || type == QMI8658_TAP_TYPE_DOUBLE)
-                && !cooldown) {
-                ESP_LOGI(TAG, "tap: %s",
-                         type == QMI8658_TAP_TYPE_DOUBLE ? "double" : "single");
-                last_tap_ms = now_ticks;
-            }
-        }
-        if (rising & QMI8658_EVT_WOM) {
-            ESP_LOGI(TAG, "wake-on-motion");
-        }
-        if (rising & QMI8658_EVT_ANYMOT) {
-            ESP_LOGI(TAG, "any-motion");
-        }
-        if (rising & QMI8658_EVT_NOMOT) {
-            ESP_LOGI(TAG, "no-motion");
-        }
-        if (rising & QMI8658_EVT_SIGMOT) {
-            ESP_LOGI(TAG, "significant-motion");
-        }
-
-        last_s1 = s1;
-
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/* imu <reset|whoami|accel|gyro|temp|stream|int> test command          */
-/* ------------------------------------------------------------------ */
-static int cmd_imu(int argc, char **argv)
-{
-    if (argc < 2) {
-        printf("Usage: imu <cmd>\r\n");
-        printf("  imu on       turn sensors on (start sampling)\r\n");
-        printf("  imu off      turn sensors off (stop sampling)\r\n");
-        printf("  imu activity configure any-motion + tap INT (data-ready off)\r\n");
-        printf("  imu inton    enable INT1/INT2 output\r\n");
-        printf("  imu intoff   disable INT1/INT2 output\r\n");
-        printf("  imu reset    reset and re-initialize the sensor\r\n");
-        printf("  imu whoami   read WHO_AM_I register\r\n");
-        printf("  imu accel    read accelerometer (g)\r\n");
-        printf("  imu gyro     read gyroscope (dps)\r\n");
-        printf("  imu temp     read die temperature (C)\r\n");
-        printf("  imu stream   print accel/gyro for a short time\r\n");
-        return 1;
-    }
-
-    const char *sub = argv[1];
-    esp_err_t err;
-
-    if (strcmp(sub, "on") == 0) {
-        err = qmi8658_sensor_on();
-        if (err != ESP_OK) {
-            printf("imu: on failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("imu: sensors ON\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "off") == 0) {
-        err = qmi8658_sensor_off();
-        if (err != ESP_OK) {
-            printf("imu: off failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("imu: sensors OFF\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "inton") == 0) {
-        err = qmi8658_enable_int(true, true);
-        if (err != ESP_OK) {
-            printf("imu: inton failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        s_int_enabled = true;
-        printf("imu: INT1/INT2 enabled\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "activity") == 0) {
-        err = qmi8658_init();
-        if (err == ESP_OK) {
-            err = qmi8658_config_activity();
-        }
-        if (err != ESP_OK) {
-            printf("imu: config activity failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("imu: activity detection configured (any-motion + tap), "
-               "data-ready disabled\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "intoff") == 0) {
-        err = qmi8658_enable_int(false, false);
-        if (err != ESP_OK) {
-            printf("imu: intoff failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        s_int_enabled = false;
-        printf("imu: INT1/INT2 disabled\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "reset") == 0) {
-        err = qmi8658_reset();
-        if (err != ESP_OK) {
-            printf("imu: reset failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("imu: reset + init ok\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "whoami") == 0) {
-        uint8_t id = 0;
-        err = qmi8658_whoami(&id);
-        if (err != ESP_OK) {
-            printf("imu: whoami failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("imu: WHO_AM_I = 0x%02X\r\n", id);
-        return 0;
-    }
-
-    if (strcmp(sub, "accel") == 0) {
-        float x, y, z;
-        err = qmi8658_read_accel(&x, &y, &z);
-        if (err != ESP_OK) {
-            printf("imu: accel failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("imu: accel x=%.4f g  y=%.4f g  z=%.4f g\r\n", x, y, z);
-        return 0;
-    }
-
-    if (strcmp(sub, "gyro") == 0) {
-        float x, y, z;
-        err = qmi8658_read_gyro(&x, &y, &z);
-        if (err != ESP_OK) {
-            printf("imu: gyro failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("imu: gyro x=%.2f dps  y=%.2f dps  z=%.2f dps\r\n", x, y, z);
-        return 0;
-    }
-
-    if (strcmp(sub, "temp") == 0) {
-        float c;
-        err = qmi8658_read_temp(&c);
-        if (err != ESP_OK) {
-            printf("imu: temp failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("imu: temp = %.2f C\r\n", c);
-        return 0;
-    }
-
-    if (strcmp(sub, "stream") == 0) {
-        qmi8658_init();
-        for (int i = 0; i < 20; i++) {
-            float ax, ay, az, gx, gy, gz;
-            if (qmi8658_read_accel(&ax, &ay, &az) == ESP_OK &&
-                qmi8658_read_gyro(&gx, &gy, &gz) == ESP_OK) {
-                printf("acc[%.2f %.2f %.2f] g  gyro[%.2f %.2f %.2f] dps\r\n",
-                       ax, ay, az, gx, gy, gz);
-            }
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-        return 0;
-    }
-
-    printf("Unknown imu subcommand '%s' (use on|off|activity|inton|intoff|reset|whoami|accel|gyro|temp|stream)\r\n", sub);
-    return 1;
-}
-
-static const cli_cmd_desc_t qmi8658_commands[] = {
-    { "imu", "QMI8658 IMU: on|off|activity|inton|intoff|reset|whoami|accel|gyro|temp|stream",
-      cmd_imu, NULL, 0 },
-};
-
-void qmi8658_register_commands(void)
-{
-    cli_register_commands(qmi8658_commands,
-                          sizeof(qmi8658_commands) / sizeof(qmi8658_commands[0]));
-}

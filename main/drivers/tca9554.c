@@ -1,18 +1,30 @@
+﻿/*
+ * tca9554.c - TCA9554 I2C 转 8 路 GPIO 扩展器驱动
+ * ============================================================================
+ * 芯片提供 3 个关键寄存器：
+ *   CONFIG：方向（某位=1 输入，0 输出）
+ *   OUTPUT：输出电平
+ *   INPUT ：输入电平（只读）
+ *
+ * 板子上的屏幕复位、触摸复位、SD 卡检测、IMU 中断等线都接在这里。
+ * 本文件只提供读寄存器 / 写寄存器 / 设方向 / 设电平 / 读电平这些 API。
+ * ============================================================================
+ */
+
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
 #include "driver/i2c_master.h"
 
-#include "commands.h"
 #include "i2c_bus.h"
 #include "tca9554.h"
 
 static const char *TAG = "tca9554";
 
-static i2c_master_dev_handle_t s_dev;
+static i2c_master_dev_handle_t s_dev;   /* 本芯片在共享总线上的设备句柄 */
 
+/* 懒初始化：第一次使用时在本总线上添加 TCA9554 设备句柄。 */
 static esp_err_t tca_dev(void)
 {
     if (s_dev != NULL) {
@@ -35,6 +47,7 @@ static esp_err_t tca_dev(void)
     return err;
 }
 
+/* 读一个寄存器。 */
 esp_err_t tca9554_read_reg(uint8_t reg, uint8_t *val)
 {
     if (val == NULL) {
@@ -46,6 +59,7 @@ esp_err_t tca9554_read_reg(uint8_t reg, uint8_t *val)
     return i2c_master_transmit_receive(s_dev, &reg, 1, val, 1, I2C_BUS_TIMEOUT_MS);
 }
 
+/* 写一个寄存器。 */
 esp_err_t tca9554_write_reg(uint8_t reg, uint8_t val)
 {
     if (tca_dev() != ESP_OK) {
@@ -55,6 +69,7 @@ esp_err_t tca9554_write_reg(uint8_t reg, uint8_t val)
     return i2c_master_transmit(s_dev, buf, sizeof(buf), I2C_BUS_TIMEOUT_MS);
 }
 
+/* 写整个方向寄存器（1=输入，0=输出）。 */
 esp_err_t tca9554_set_config(uint8_t config)
 {
     return tca9554_write_reg(TCA9554_REG_CONFIG, config);
@@ -65,11 +80,16 @@ esp_err_t tca9554_write_output(uint8_t value)
     return tca9554_write_reg(TCA9554_REG_OUTPUT, value);
 }
 
+/* 读整个输入寄存器。 */
 esp_err_t tca9554_read_input(uint8_t *val)
 {
     return tca9554_read_reg(TCA9554_REG_INPUT, val);
 }
 
+/*
+ * 设置某个引脚（1..8）的方向。
+ * 做法：先读当前 CONFIG，再改对应位，最后写回。
+ */
 esp_err_t tca9554_set_mode(uint8_t pin, bool input)
 {
     if (pin < 1 || pin > 8) {
@@ -89,6 +109,7 @@ esp_err_t tca9554_set_mode(uint8_t pin, bool input)
     return tca9554_set_config(cfg);
 }
 
+/* 设置某个引脚（1..8）的输出电平（读-改-写 OUTPUT 寄存器）。 */
 esp_err_t tca9554_set_level(uint8_t pin, bool level)
 {
     if (pin < 1 || pin > 8) {
@@ -108,6 +129,7 @@ esp_err_t tca9554_set_level(uint8_t pin, bool level)
     return tca9554_write_output(out);
 }
 
+/* 读某个引脚（1..8）的输入电平。 */
 esp_err_t tca9554_get_level(uint8_t pin, bool *level)
 {
     if (pin < 1 || pin > 8 || level == NULL) {
@@ -122,9 +144,10 @@ esp_err_t tca9554_get_level(uint8_t pin, bool *level)
     return ESP_OK;
 }
 
+/* 初始化：所有引脚设为输出、输出低电平。 */
 esp_err_t tca9554_init(void)
 {
-    /* All pins output, outputs low. */
+    /* 全部引脚设为输出（CONFIG=0），输出低电平（OUTPUT=0）。 */
     esp_err_t err = tca9554_write_output(0x00);
     if (err != ESP_OK) {
         return err;
@@ -136,132 +159,3 @@ esp_err_t tca9554_init(void)
     return err;
 }
 
-/* ------------------------------------------------------------------ */
-/* exio <init|mode|set|get|read|write|dump> ... test command           */
-/* ------------------------------------------------------------------ */
-static int cmd_exio(int argc, char **argv)
-{
-    if (argc < 2) {
-        printf("Usage: exio <cmd> ...\r\n");
-        printf("  exio init                    all pins output, low\r\n");
-        printf("  exio mode <pin1-8> <in|out>  set pin direction\r\n");
-        printf("  exio set <pin1-8> <0|1>      set output level\r\n");
-        printf("  exio get <pin1-8>            read input level\r\n");
-        printf("  exio read                    read input register\r\n");
-        printf("  exio write <0x00-0xFF>       write output register\r\n");
-        printf("  exio dump                    dump config/output/input regs\r\n");
-        return 1;
-    }
-
-    const char *sub = argv[1];
-    esp_err_t err;
-
-    if (strcmp(sub, "init") == 0) {
-        err = tca9554_init();
-        if (err != ESP_OK) {
-            printf("exio: init failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("exio: init ok\r\n");
-        return 0;
-    }
-
-    if (strcmp(sub, "mode") == 0) {
-        if (argc < 4) {
-            printf("Usage: exio mode <pin1-8> <in|out>\r\n");
-            return 1;
-        }
-        int pin = (int)strtol(argv[2], NULL, 0);
-        bool input = (strcmp(argv[3], "in") == 0);
-        err = tca9554_set_mode((uint8_t)pin, input);
-        if (err != ESP_OK) {
-            printf("exio: mode failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("exio: pin %d -> %s\r\n", pin, input ? "input" : "output");
-        return 0;
-    }
-
-    if (strcmp(sub, "set") == 0) {
-        if (argc < 4) {
-            printf("Usage: exio set <pin1-8> <0|1>\r\n");
-            return 1;
-        }
-        int pin = (int)strtol(argv[2], NULL, 0);
-        bool level = (strtol(argv[3], NULL, 0) != 0);
-        err = tca9554_set_level((uint8_t)pin, level);
-        if (err != ESP_OK) {
-            printf("exio: set failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("exio: pin %d = %d\r\n", pin, level ? 1 : 0);
-        return 0;
-    }
-
-    if (strcmp(sub, "get") == 0) {
-        if (argc < 3) {
-            printf("Usage: exio get <pin1-8>\r\n");
-            return 1;
-        }
-        int pin = (int)strtol(argv[2], NULL, 0);
-        bool level = false;
-        err = tca9554_get_level((uint8_t)pin, &level);
-        if (err != ESP_OK) {
-            printf("exio: get failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("exio: pin %d = %d\r\n", pin, level ? 1 : 0);
-        return 0;
-    }
-
-    if (strcmp(sub, "read") == 0) {
-        uint8_t v = 0;
-        err = tca9554_read_input(&v);
-        if (err != ESP_OK) {
-            printf("exio: read failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("exio: input = 0x%02X\r\n", v);
-        return 0;
-    }
-
-    if (strcmp(sub, "write") == 0) {
-        if (argc < 3) {
-            printf("Usage: exio write <0x00-0xFF>\r\n");
-            return 1;
-        }
-        uint8_t v = (uint8_t)strtol(argv[2], NULL, 0);
-        err = tca9554_write_output(v);
-        if (err != ESP_OK) {
-            printf("exio: write failed: %s\r\n", esp_err_to_name(err));
-            return 1;
-        }
-        printf("exio: output = 0x%02X\r\n", v);
-        return 0;
-    }
-
-    if (strcmp(sub, "dump") == 0) {
-        uint8_t cfg = 0, out = 0, in = 0;
-        if (tca9554_read_reg(TCA9554_REG_CONFIG, &cfg) != ESP_OK ||
-            tca9554_read_reg(TCA9554_REG_OUTPUT, &out) != ESP_OK ||
-            tca9554_read_reg(TCA9554_REG_INPUT, &in) != ESP_OK) {
-            printf("exio: dump failed\r\n");
-            return 1;
-        }
-        printf("exio: config=0x%02X output=0x%02X input=0x%02X\r\n", cfg, out, in);
-        return 0;
-    }
-
-    printf("Unknown exio subcommand '%s' (use init|mode|set|get|read|write|dump)\r\n", sub);
-    return 1;
-}
-
-static const cli_cmd_desc_t tca9554_commands[] = {
-    { "exio", "TCA9554 expander: init|mode|set|get|read|write|dump", cmd_exio, NULL, 0 },
-};
-
-void tca9554_register_commands(void)
-{
-    cli_register_commands(tca9554_commands,
-                          sizeof(tca9554_commands) / sizeof(tca9554_commands[0]));
-}

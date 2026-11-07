@@ -1,8 +1,9 @@
-#pragma once
+﻿#pragma once
 
 #include <stdint.h>
 #include <stdbool.h>
 #include "esp_err.h"
+#include "sdmmc_cmd.h"
 
 /**
  * @brief SD card (SDMMC, 1-bit mode) driver with FAT filesystem.
@@ -55,16 +56,8 @@ bool sd_is_mounted(void);
  */
 uint32_t sd_card_size_mb(void);
 
-/** Stack size (bytes) for the SD card hot-plug task. */
-#define SD_TASK_STACK_SIZE   4096
-/** Priority for the SD card hot-plug task. */
-#define SD_TASK_PRIORITY     2
+/** @brief Raw card handle (NULL if not mounted); for sdmmc_card_print_info(). */
+sdmmc_card_t *sd_get_card(void);
 
-/**
- * @brief FreeRTOS task: polls the TCA9554 card-detect line and mounts on
- *        insertion / unmounts on removal (hot-plug).
- */
-void sd_task(void *arg);
 
-/** @brief Register the "sd" CLI command (SD card test). */
-void sd_register_commands(void);
+

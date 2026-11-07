@@ -1,32 +1,47 @@
+﻿/*
+ * battery.c - 电池电压采样（ADC 单次转换 + 校准）
+ * ============================================================================
+ * 只负责“读电池电压”这一件事：
+ *   - 用 ADC oneshot 驱动读 BAT_ADC_GPIO 上的原始值；
+ *   - 用 eFuse 校准曲线把原始值换算成毫伏；
+ *   - 再乘以分压比 BAT_ADC_DIVIDER_RATIO 得到真实电池电压。
+ *
+ * 电源锁存/长按关机等流程在 app/cmd_battery.c 里，不在本文件。
+ * ============================================================================
+ */
+
 #include <stdio.h>
 #include <string.h>
 
 #include "esp_log.h"
 #include "driver/gpio.h"
-#include "esp_adc/adc_oneshot.h"
-#include "esp_adc/adc_cali.h"
-#include "esp_adc/adc_cali_scheme.h"
+#include "esp_adc/adc_oneshot.h"      /* ADC 单次读取 */
+#include "esp_adc/adc_cali.h"         /* ADC 校准 */
+#include "esp_adc/adc_cali_scheme.h"  /* 校准方案（曲线拟合） */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "commands.h"
 #include "battery.h"
 
 static const char *TAG = "battery";
 
-#define BAT_OFF_LOW_MS   6000   /* 6s low level on KEY_BAT => power off */
-#define BAT_POLL_MS      50
-#define BAT_VBAT_PERIOD_MS  1000  /* voltage sample period */
+#define BAT_OFF_LOW_MS   6000   /* KEY_BAT 持续低 6 秒 => 断电 */
+#define BAT_POLL_MS      50     /* 轮询周期 */
+#define BAT_VBAT_PERIOD_MS  1000  /* 电压采样周期 */
 
 /* ------------------------------------------------------------------ */
-/* Battery voltage via ADC                                             */
+/* ADC 相关状态（首次初始化后复用）                                    */
 /* ------------------------------------------------------------------ */
-static adc_oneshot_unit_handle_t s_adc_handle;
-static adc_cali_handle_t         s_adc_cali;
-static adc_channel_t             s_adc_channel;
-static bool                      s_adc_ready;
+static adc_oneshot_unit_handle_t s_adc_handle;   /* ADC 单元句柄 */
+static adc_cali_handle_t         s_adc_cali;     /* 校准句柄（可能为 NULL） */
+static adc_channel_t             s_adc_channel;  /* 电池电压对应的 ADC 通道 */
+static bool                      s_adc_ready;    /* 是否已初始化 */
 
-static bool battery_adc_init(void)
+/*
+ * 初始化电池 ADC（幂等：重复调用直接返回 true）。
+ * 失败返回 false。
+ */
+bool battery_adc_init(void)
 {
     if (s_adc_ready) {
         return true;
@@ -76,9 +91,12 @@ static bool battery_adc_init(void)
     return true;
 }
 
+/*
+ * 读一次电池电压（毫伏）。返回 -1 表示失败（未初始化或读取/换算出错）。
+ */
 int battery_read_voltage_mv(void)
 {
-    /* ADC is initialized once by battery_adc_init() (called from battery_task). */
+    /* ADC 需先由 battery_adc_init() 初始化（app 层开机时已调用）。 */
     if (!s_adc_ready) {
         return -1;
     }
@@ -94,114 +112,11 @@ int battery_read_voltage_mv(void)
             return -1;
         }
     } else {
-        /* Uncalibrated fallback: assume 12 dB atten, ~3.1V full scale, 12-bit. */
+        /* 没有校准数据时的粗略估算：12dB 衰减、满量程约 3.1V、12 位。 */
         mv = (raw * 3100) / 4095;
     }
 
     return (int)(mv * BAT_ADC_DIVIDER_RATIO);
 }
 
-/* ------------------------------------------------------------------ */
-/* Power control + main task                                           */
-/* ------------------------------------------------------------------ */
-void battery_task(void *arg)
-{
-    gpio_config_t key_cfg = {
-        .pin_bit_mask = (1ULL << KEY_BAT_GPIO),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&key_cfg);
 
-    gpio_config_t ctrl_cfg = {
-        .pin_bit_mask = (1ULL << BAT_CONTROL_GPIO),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&ctrl_cfg);
-
-    /* Battery boot: latch power on. */
-    if (gpio_get_level(KEY_BAT_GPIO) == 0) {
-        gpio_set_level(BAT_CONTROL_GPIO, 1);
-        ESP_LOGI(TAG, "battery boot detected, BAT_CONTROL high (power latched)");
-    }
-
-    /* Bring up the ADC so voltage can be reported. */
-    if (battery_adc_init()) {
-        int mv = battery_read_voltage_mv();
-        if (mv >= 0) {
-            ESP_LOGI(TAG, "battery voltage: %d mV", mv);
-        }
-    }
-
-    /* Loop: sample voltage periodically and power off after KEY_BAT stays
-     * low for >= 6s. */
-    uint32_t low_ms = 0;
-    // uint32_t vbat_ms = 0;
-    while (1) {
-        if (gpio_get_level(KEY_BAT_GPIO) == 0) {
-            low_ms += BAT_POLL_MS;
-            if (low_ms >= BAT_OFF_LOW_MS) {
-                gpio_set_level(BAT_CONTROL_GPIO, 0);
-                ESP_LOGI(TAG, "KEY_BAT low for %d ms, BAT_CONTROL low (power off)",
-                         BAT_OFF_LOW_MS);
-                break;
-            }
-        } else {
-            low_ms = 0;
-        }
-
-        // vbat_ms += BAT_POLL_MS;
-        // if (vbat_ms >= BAT_VBAT_PERIOD_MS) {
-        //     vbat_ms = 0;
-        //     int mv = battery_read_voltage_mv();
-        //     if (mv >= 0) {
-        //         ESP_LOGI(TAG, "battery voltage: %d mV", mv);
-        //     }
-        // }
-
-        vTaskDelay(pdMS_TO_TICKS(BAT_POLL_MS));
-    }
-
-    vTaskDelete(NULL);
-}
-
-/* ------------------------------------------------------------------ */
-/* bat <vget> command                                                  */
-/* ------------------------------------------------------------------ */
-static int cmd_bat(int argc, char **argv)
-{
-    if (argc < 2) {
-        printf("Usage: bat <vget>\r\n");
-        printf("  bat vget   Read the battery voltage\r\n");
-        return 1;
-    }
-
-    const char *sub = argv[1];
-    if (strcmp(sub, "vget") == 0) {
-        int mv = battery_read_voltage_mv();
-        if (mv < 0) {
-            printf("Failed to read battery voltage\r\n");
-            return 1;
-        }
-        printf("Battery voltage: %d mV (%d.%03d V)\r\n", mv, mv / 1000, mv % 1000);
-        return 0;
-    }
-
-    printf("Unknown bat subcommand '%s' (use vget)\r\n", sub);
-    return 1;
-}
-
-static const cli_cmd_desc_t battery_commands[] = {
-    { "bat", "Battery: bat vget (read voltage)", cmd_bat, NULL, 0 },
-};
-
-void battery_register_commands(void)
-{
-    cli_register_commands(battery_commands,
-                          sizeof(battery_commands) / sizeof(battery_commands[0]));
-}

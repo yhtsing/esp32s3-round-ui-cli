@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stddef.h>
 #include "esp_err.h"
 #include "driver/i2c_master.h"
 
@@ -21,8 +22,16 @@
  */
 i2c_master_bus_handle_t i2c_bus_get(void);
 
-/**
- * @brief Register the "i2c" CLI command (scan/read/write).
- *        Call after the console REPL environment has been created.
- */
-void i2c_register_commands(void);
+/* -------------------------------------------------------------------------
+ * Generic bus operations on a temporary device handle (for the CLI/test tool).
+ * These add a device handle, do one transaction, then remove it.
+ * ------------------------------------------------------------------------- */
+
+/** @brief Probe whether a device ACKs at the given 7-bit address. */
+esp_err_t i2c_bus_probe(uint16_t addr);
+
+/** @brief Read `len` bytes starting at register `reg` from device `addr`. */
+esp_err_t i2c_bus_read(uint16_t addr, uint8_t reg, uint8_t *buf, size_t len);
+
+/** @brief Write one value to register `reg` of device `addr`. */
+esp_err_t i2c_bus_write(uint16_t addr, uint8_t reg, uint8_t val);

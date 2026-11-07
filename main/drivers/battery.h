@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <stdint.h>
 
@@ -30,10 +30,6 @@
  */
 #define BAT_ADC_DIVIDER_RATIO   0.003f
 
-/** Stack size (bytes) for the battery task. */
-#define BAT_TASK_STACK_SIZE  4096
-/** Priority for the battery task. */
-#define BAT_TASK_PRIORITY    2
 
 /**
  * @brief FreeRTOS task entry implementing the battery power + voltage logic.
@@ -42,7 +38,6 @@
  * this is a battery boot, periodically samples the battery voltage and powers
  * off after KEY_BAT has been held low for the configured time.
  */
-void battery_task(void *arg);
 
 /**
  * @brief Read the current battery voltage in millivolts.
@@ -55,7 +50,8 @@ void battery_task(void *arg);
 int battery_read_voltage_mv(void);
 
 /**
- * @brief Register the "bat" CLI command (vget).
- *        Call after the console REPL environment has been created.
+ * @brief Initialize the battery ADC (idempotent).
+ * @return true on success.
  */
-void battery_register_commands(void);
+bool battery_adc_init(void);
+

@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <stdint.h>
 #include <stddef.h>
@@ -21,10 +21,6 @@
 #define DMIC_SAMPLE_RATE    16000
 #define DMIC_I2S_PORT       I2S_NUM_0
 
-/** Stack size (bytes) for the DMIC capture task. */
-#define DMIC_TASK_STACK_SIZE 4096
-/** Priority for the DMIC capture task. */
-#define DMIC_TASK_PRIORITY   3
 
 /** @brief Initialize the I2S RX channel for the digital microphone. */
 esp_err_t dmic_init(void);
@@ -45,11 +41,4 @@ esp_err_t dmic_deinit(void);
  */
 esp_err_t dmic_read(int16_t *buf, size_t samples, size_t *bytes_read, uint32_t timeout_ms);
 
-/**
- * @brief FreeRTOS task: reads the mic for a fixed window and reports the
- *        signal level (peak / RMS) on the console log.
- */
-void dmic_task(void *arg);
 
-/** @brief Register the "mic" CLI command (DMIC test). */
-void dmic_register_commands(void);

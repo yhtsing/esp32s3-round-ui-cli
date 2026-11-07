@@ -75,8 +75,8 @@ esp_err_t spd2010_test_pattern(void);
  */
 bool spd2010_get_touch(uint16_t *x, uint16_t *y, uint8_t *point_num);
 
-/** @brief Register the "lcd" CLI command (SPD2010 test). */
-void spd2010_register_commands(void);
+/** @brief Reset the touch controller (re-runs its state machine). */
+void spd2010_touch_reset(void);
 
 /**
  * @brief Block until the panel's TE (tearing-effect) signal has a rising edge.
