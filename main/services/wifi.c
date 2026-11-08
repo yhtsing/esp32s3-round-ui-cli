@@ -36,6 +36,7 @@
 #include "freertos/event_groups.h"  /* 事件组：用 bit 表示"已连接/失败"等状态 */
 
 #include "wifi.h"         /* 本模块对外接口 */
+#include "time_sync.h"    /* 联网后自动对时（SNTP -> RTC） */
 
 /* 日志打印时的标签，日志会显示为 "wifi: ..." */
 static const char *TAG = "wifi";
@@ -208,6 +209,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         s_ip[0] = '\0';        /* 清空 IP */
         ESP_LOGW(TAG, "disconnected (reason=%d)", ev->reason);
 
+        /* 断网后 SNTP 无法发包，先停掉；重连拿到 IP 会再次启动 */
+        time_sync_stop();
+
         /* 如果允许重连且还没超过最大次数，就再试一次 */
         if (s_reconnect_enabled && s_retry_num < WIFI_MAX_RETRY) {
             s_retry_num++;
@@ -227,6 +231,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         s_retry_num = 0;   /* 连上了，重试计数清零 */
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
         ESP_LOGI(TAG, "connected, IP=%s", s_ip);
+
+        /* 拿到 IP 说明 UDP 出网可用：启动 SNTP 对时（对时成功写回 RTC） */
+        time_sync_start();
     }
 }
 

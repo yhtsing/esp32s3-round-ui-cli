@@ -28,6 +28,7 @@ idf_component_register(
         "drivers/sd_card.c"
         "services/ble.c"
         "services/wifi.c"
+        "services/time_sync.c"
         "services/lvgl_port.c"
         "services/ui_app.c"
     INCLUDE_DIRS
@@ -38,4 +39,4 @@ idf_component_register(
         "services"
     REQUIRES
         console driver esp_adc fatfs sdmmc esp_lcd
-        chmorgan__esp-audio-player lvgl bt nvs_flash esp_wifi esp_netif)
+        chmorgan__esp-audio-player lvgl bt nvs_flash esp_wifi esp_netif lwip)
