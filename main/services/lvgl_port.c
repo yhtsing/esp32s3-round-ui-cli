@@ -22,6 +22,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -29,6 +30,7 @@
 #include "lvgl.h"
 #include "demos/lv_demos.h"
 #include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_io.h"
 
 #include "spd2010.h"
 #include "lvgl_port.h"
@@ -75,6 +77,21 @@ static void rounder_cb(lv_disp_drv_t *drv, lv_area_t *area)
     area->x2 = ((area->x2 >> 2) << 2) + 3;
 }
 
+/* SPI DMA 颜色传输完成回调（esp_lcd 在传输完成时调用，可能在中断上下文中）：
+ * 真正在这里通知 LVGL "这块缓冲可以复用了"（取代 flush_cb 里的同步通知）。
+ * 在注册回调之前（面板初始化阶段也可能产色）或面板尚未挂接到 LVGL 时不动作。 */
+static bool IRAM_ATTR notify_lvgl_flush_ready(esp_lcd_panel_io_handle_t panel_io,
+                                              void *edata, void *user_ctx)
+{
+    (void)panel_io;
+    (void)edata;
+    (void)user_ctx;
+    if (s_disp != NULL) {
+        lv_disp_flush_ready(&s_disp_drv);
+    }
+    return false;
+}
+
 /* Draw buffer -> panel. LVGL color is RGB565 (2 bytes, byte-swapped via CONFIG_LV_COLOR_16_SWAP). */
 static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
 {
@@ -89,14 +106,25 @@ static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *colo
         frame_synced = true;
     }
 
+    /* Color transfer is queued on the SPI DMA queue (trans_queue_depth > 0);
+     * it may still be in flight when this call returns. Do NOT render into
+     * the buffer again before the transfer is actually done — reuse is
+     * gated by lv_disp_flush_ready(), which is called from the DMA
+     * color-transfer-done callback (notify_lvgl_flush_ready) below. */
     esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1,
                               area->x2 + 1, area->y2 + 1, color_map);
-    lv_disp_flush_ready(drv);
 
-    /* lv_disp_flush_is_last() must be called AFTER lv_disp_flush_ready(). */
+    /* lv_disp_flush_is_last(): query whether this flush is the last chunk of
+     * the current frame. It only reads the rendering state, so calling it
+     * here (before flush_ready arrives via the DMA callback) is fine. */
     if (lv_disp_flush_is_last(drv)) {
         frame_synced = false;   /* frame finished -> next flush re-syncs */
     }
+
+    /* Note: lv_disp_flush_ready() is NOT called here. It is called from
+     * notify_lvgl_flush_ready() when the SPI DMA transfer actually
+     * completes, so LVGL never reuses a buffer still being read by DMA
+     * (prevents graffiti/shifted lines from buffer overwrite racing). */
 }
 
 /* 触摸读取回调：LVGL 每次要更新触摸状态时会调用这里。
@@ -146,6 +174,18 @@ esp_err_t lvgl_port_init(void)
         return ESP_FAIL;
     }
 
+    /* 色彩传输完成的 DMA 回调 -> lv_disp_flush_ready。
+     * 在 LVGL 开始渲染之前注册好。 */
+    esp_lcd_panel_io_callbacks_t io_cbs = {
+        .on_color_trans_done = notify_lvgl_flush_ready,
+    };
+    esp_err_t err2 = esp_lcd_panel_io_register_event_callbacks(spd2010_get_io(),
+                                                               &io_cbs, NULL);
+    if (err2 != ESP_OK) {
+        ESP_LOGE(TAG, "register flush-ready callback failed: %s", esp_err_to_name(err2));
+        return err2;
+    }
+
     /* Recursive mutex: LVGL must be accessed from one context at a time. */
     s_lvgl_mutex = xSemaphoreCreateRecursiveMutex();
     if (s_lvgl_mutex == NULL) {
@@ -159,14 +199,18 @@ esp_err_t lvgl_port_init(void)
     /* Draw buffers must live in internal DMA-capable RAM (SPI/QSPI DMA can't
      * read PSRAM). After BLE + WiFi are enabled, internal DMA RAM is scarce,
      * so try progressively smaller buffers until allocation succeeds:
-     *   40 lines x2 -> 20 x2 -> 10 x2 -> 10 x1 (single buffer).
+     *   80 lines x2 -> 40 x2 -> 20 x2 -> 10 x1 (single buffer).
+     * 更大的单块缓冲 = 每帧更少的"切块"（更少的窗口命令/入队开销），
+     * 全帧 GRAM 写窗口更短，滚动等大区域重绘更不易被面板扫描追上。
      * Even a single small buffer works, just with more flush calls. */
-    static const int candidate_lines[] = { LVGL_BUF_LINES, 20, 10 };
+    static const int candidate_lines[] = { 80, LVGL_BUF_LINES, 20, 10 };
     lv_color_t *buf1 = NULL;
     lv_color_t *buf2 = NULL;
     size_t pixels = 0;
+    int chosen_lines = LVGL_BUF_LINES;
 
     for (size_t i = 0; i < sizeof(candidate_lines) / sizeof(candidate_lines[0]); i++) {
+        chosen_lines = candidate_lines[i];
         pixels = (size_t)SPD2010_LCD_WIDTH * candidate_lines[i];
         size_t bytes = pixels * sizeof(lv_color_t);
         buf1 = heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
@@ -175,7 +219,7 @@ esp_err_t lvgl_port_init(void)
         }
         buf2 = heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         ESP_LOGW(TAG, "LVGL draw buffers: %d lines x%s",
-                 candidate_lines[i], buf2 ? "2" : "1");
+                 chosen_lines, buf2 ? "2" : "1");
         break;
     }
 
@@ -218,7 +262,7 @@ esp_err_t lvgl_port_init(void)
                 LVGL_PORT_TASK_PRIORITY, &s_lvgl_task);
 
     ESP_LOGI(TAG, "LVGL port ready (%dx%d, %d-line buffers)",
-             SPD2010_LCD_WIDTH, SPD2010_LCD_HEIGHT, LVGL_BUF_LINES);
+             SPD2010_LCD_WIDTH, SPD2010_LCD_HEIGHT, chosen_lines);
     return ESP_OK;
 }
 

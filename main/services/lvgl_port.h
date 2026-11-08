@@ -14,8 +14,10 @@
  * Requires the display to be initialized first (spd2010_init()).
  */
 
-/** Stack size (bytes) for the LVGL handler task. */
-#define LVGL_PORT_TASK_STACK_SIZE   (6 * 1024)
+/** Stack size (bytes) for the LVGL handler task.
+ *  12 KiB: image decoding (lodepng / sjpg over stdio) runs in LVGL timers
+ *  (i.e. on this task's stack) when the photo preview page is used. */
+#define LVGL_PORT_TASK_STACK_SIZE   (12 * 1024)
 /** Priority for the LVGL handler task. */
 #define LVGL_PORT_TASK_PRIORITY     2
 

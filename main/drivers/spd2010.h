@@ -53,6 +53,11 @@ esp_err_t spd2010_init(void);
 /** @brief Get the underlying esp_lcd panel handle (NULL if not initialized). */
 void *spd2010_get_panel(void);
 
+/** @brief Get the underlying esp_lcd panel-IO handle (NULL if not initialized).
+ *         Needed by the LVGL port to register the color-transfer-done
+ *         callback (see esp_lcd_panel_io_register_event_callbacks). */
+void *spd2010_get_io(void);
+
 /** @brief Set backlight brightness (0..100). */
 void spd2010_set_backlight(uint8_t percent);
 

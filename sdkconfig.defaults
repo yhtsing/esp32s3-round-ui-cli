@@ -62,12 +62,15 @@ CONFIG_LV_MEM_CUSTOM=y
 CONFIG_LV_MEM_SIZE_KILOBYTES=48
 # JPEG + split-JPG decoder, and stdio FS so LVGL can open /sdcard files.
 CONFIG_LV_USE_SJPG=y
+CONFIG_LV_USE_PNG=y
+CONFIG_LV_USE_BMP=y
 CONFIG_LV_USE_FS_STDIO=y
 CONFIG_LV_FS_STDIO_LETTER=65
-# Fonts
+# Fonts (48 = big clock face on the home page; 12/14/16 for UI text)
 CONFIG_LV_FONT_MONTSERRAT_12=y
 CONFIG_LV_FONT_MONTSERRAT_14=y
 CONFIG_LV_FONT_MONTSERRAT_16=y
+CONFIG_LV_FONT_MONTSERRAT_48=y
 # Widgets demo (used by the lcd ui command); do NOT build all examples
 CONFIG_LV_USE_DEMO_WIDGETS=y
 # CONFIG_LV_BUILD_EXAMPLES is not set

@@ -56,7 +56,7 @@ static const app_task_desc_t g_tasks[] = {
     /* SD 卡：热插拔检测 + 自动挂载/卸载 */
     { .entry = sd_task, .name = "sd", .stack_size = SD_TASK_STACK_SIZE,
       .priority = SD_TASK_PRIORITY, .arg = NULL },
-    /* UI：初始化 LCD + LVGL 并显示开机界面 */
+    /* UI：初始化 LCD + LVGL 并显示应用主界面（时间+IMU / 音乐 / 图库） */
     { .entry = lvgl_start_task, .name = "ui", .stack_size = LVGL_TASK_STACK_SIZE,
       .priority = LVGL_TASK_PRIORITY, .arg = NULL },
     /* WiFi：开机初始化并自动连接已保存的热点 */

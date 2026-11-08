@@ -46,6 +46,7 @@
 static const char *TAG = "spd2010";
 
 static esp_lcd_panel_handle_t s_panel;
+static esp_lcd_panel_io_handle_t s_io;      /* panel IO（供逐屏注册传输完成回调） */
 static bool s_ready;
 static uint8_t s_bl = 70;
 
@@ -161,6 +162,11 @@ void *spd2010_get_panel(void)
     return (void *)s_panel;
 }
 
+void *spd2010_get_io(void)
+{
+    return (void *)s_io;
+}
+
 /* ------------------------------------------------------------------ */
 /* Display reset + QSPI init                                           */
 /* ------------------------------------------------------------------ */
@@ -204,6 +210,10 @@ static esp_err_t qspi_init(void)
         .dc_gpio_num = -1,          /* QSPI 没有独立的 D/C 脚，命令用 opcode 区分 */
         .spi_mode = 0,
         .pclk_hz = 80 * 1000 * 1000,/* 80MHz */
+        /* 注意：depth>=1 时 esp_lcd 对色彩数据用队列+DMA 异步搬运。
+         * 不能填 0 —— esp_lcd 直接把它当作 xQueueCreate 的长度，为 0 时
+         * FreeRTOS 断言失败。窗口命令(CASET/RASET)发送前会自动排空在途
+         * 数据，配合下方 flush_cb 的每帧 TE 同步不会产生撕裂。 */
         .trans_queue_depth = 10,
         .on_color_trans_done = NULL,
         .user_ctx = NULL,
@@ -224,6 +234,7 @@ static esp_err_t qspi_init(void)
         ESP_LOGE(TAG, "new_panel_io_spi failed: %s", esp_err_to_name(err));
         return err;
     }
+    s_io = io;
 
     spd2010_vendor_config_t vendor_cfg = {
         .flags = { .use_qspi_interface = 1 },

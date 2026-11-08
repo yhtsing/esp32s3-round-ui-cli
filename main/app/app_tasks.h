@@ -30,7 +30,8 @@
 #define SD_TASK_PRIORITY              2
 
 /* LVGL 启动任务：初始化屏幕和界面 */
-#define LVGL_TASK_STACK_SIZE          (6 * 1024)
+/* UI：开机初始化 LCD+LVGL 并现场构建主界面（构建期局部变量较多） */
+#define LVGL_TASK_STACK_SIZE          (12 * 1024)
 #define LVGL_TASK_PRIORITY            2
 
 /* WiFi 启动任务：开机自动连接 */

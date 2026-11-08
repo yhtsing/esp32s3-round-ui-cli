@@ -1,0 +1,658 @@
+/*
+ * ui_app.c - 圆形屏应用主界面：三页横向滑动（tileview）
+ * ============================================================================
+ *   页1 时间 + IMU：每 1s 读 PCF85063 更新时钟，每 500ms 读 QMI8658 更新数据
+ *   页2 音乐      ：扫描 /sdcard 根目录的 .mp3/.wav，点击行播放（pcm5101 异步
+ *                   播放），播放中的行高亮 + 图标变 STOP，结束自动取消高亮
+ *   页3 图库      ：扫描 /sdcard 根目录的 .jpg/.sjpg/.png/.bmp（小写扩展名，
+ *                   与 LVGL 解码器识别规则一致），点击行进入全屏预览
+ *                   （超尺寸自动等比缩小），点击关闭
+ *
+ * 页面切换用 tileview（横向拖拽），屏幕下方有三个圆点指示当前页。
+ * SD 卡文件列表在"进入对应页"时刷新（tile 切换即重新扫描），最多
+ * UI_MAX_FILES 个，按文件名排序。音频/图片两个列表各用一份数组，避免页间串扰。
+ *
+ * 依赖：
+ *  - CONFIG_LV_FONT_MONTSERRAT_48（大时钟字体）、14/16（默认已开）
+ *  - CONFIG_LV_USE_SJPG（默认已开）、CONFIG_LV_USE_PNG / LV_USE_BMP
+ *    （已在 sdkconfig.defaults 打开）
+ *  - 字体为 Montserrat（无中文字形），界面文字用英文；文件名过长会"..."截断
+ * ============================================================================
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>            /* strcasecmp */
+#include <dirent.h>
+#include <sys/stat.h>
+#include <stdlib.h>
+
+#include "esp_log.h"
+
+#include "lvgl.h"
+#include "spd2010.h"
+#include "lvgl_port.h"          /* lvgl_port_lock()/unlock() */
+
+#include "ui_app.h"
+
+#include "pcf85063.h"
+#include "qmi8658.h"
+#include "pcm5101.h"
+#include "sd_card.h"
+
+static const char *TAG = "ui_app";
+
+/* ------------------------------------------------------------------ */
+/* 常量                                                                */
+/* ------------------------------------------------------------------ */
+
+#define UI_MAX_FILES        16        /* 每个列表最多显示的文件数 */
+#define UI_PATH_LEN         220       /* 单条路径缓冲大小(FATFS LFN 255 内) */
+#define UI_PREVIEW_SIZE     392       /* 预览图最长边（视区留边） */
+
+/* 配色 */
+#define COL_BG            0x000810    /* 屏幕背景（近黑） */
+#define COL_PANEL         0x14202E    /* 列表面板底色 */
+#define COL_ACCENT        0x00E0FF    /* 强调色（青） */
+#define COL_TEXT          0xE0E0E0    /* 常规文字 */
+#define COL_TEXT_DIM      0x8A97A5    /* 弱化文字 */
+#define COL_DOT_OFF       0x3A4450    /* 未选中的页码点 */
+#define COL_ROW_ACTIVE    0x083A4C    /* 正在播放的行 */
+
+/* 音频扩展名（大小写不敏感）/ 图片扩展名（图片须为小写：
+ * LVGL 的 SJPG/PNG/BMP 解码器内部用 strcmp 区分大小写识别扩展名，
+ * 保持一致才能保证列表里的每一项都能真正解码） */
+static const char *const AUDIO_EXTS[] = { "mp3", "wav" };
+static const char *const IMG_EXTS[]   = { "jpg", "sjpg", "png", "bmp" };
+
+static const char *WD_NAMES[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+
+/* ------------------------------------------------------------------ */
+/* 状态                                                                */
+/* ------------------------------------------------------------------ */
+
+static bool s_built;                  /* 界面已创建（防重复构建） */
+static lv_obj_t *s_ui_scr;            /* 主界面对应的屏幕（默认屏） */
+
+static lv_obj_t *s_tv;                /* tileview 根对象 */
+static lv_obj_t *s_dots[3];           /* 底部页码指示点 */
+
+/* 页1 时间 + IMU */
+static lv_obj_t *s_time_label;
+static lv_obj_t *s_date_label;
+static lv_obj_t *s_imu_label;
+static bool      s_rtc_retry_done;    /* RTC 失败时补 init 只做一次 */
+
+/* 页2 音乐 */
+static lv_obj_t *s_audio_title;
+static lv_obj_t *s_audio_list;
+static char      s_a_paths[UI_MAX_FILES][UI_PATH_LEN];
+static lv_obj_t *s_playing_row;               /* 正在播放的行（NULL=无） */
+static char      s_playing_path[UI_PATH_LEN]; /* 正在播放的文件 */
+
+/* 页3 图库 */
+static lv_obj_t *s_img_title;
+static lv_obj_t *s_img_list;
+static char      s_i_paths[UI_MAX_FILES][UI_PATH_LEN];
+static lv_obj_t *s_preview;           /* 全屏预览浮层（NULL=未打开） */
+static char      s_preview_src[UI_PATH_LEN + 8];  /* "A:/sdcard/xxx" 形式的 LVGL 路径 */
+
+/* ------------------------------------------------------------------ */
+/* 小工具                                                              */
+/* ------------------------------------------------------------------ */
+
+/* 返回 path 中的文件名（去掉目录部分） */
+static const char *file_name_of(const char *path)
+{
+    const char *p = strrchr(path, '/');
+    return p ? p + 1 : path;
+}
+
+/*
+ * 文件名是否匹配扩展名表。
+ * ci=true  大小写不敏感（音频，我们自己的播放器按内容识别）。
+ * ci=false 严格小写匹配（图片，和 LVGL 解码器行为一致）。
+ */
+static bool ext_match(const char *name, const char *const *exts, int n_ext)
+{
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL) {
+        return false;
+    }
+    dot++;
+    for (int i = 0; i < n_ext; i++) {
+        if (strcmp(dot, exts[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* qsort 比较器：元素是 path 字符串，按（不带目录的）文件名升序 */
+static int cmp_by_name(const void *a, const void *b)
+{
+    return strcmp(file_name_of((const char *)a), file_name_of((const char *)b));
+}
+
+/*
+ * 扫描 /sdcard 根目录，把匹配扩展名的文件路径拷进 pool 并按文件名排序，
+ * 返回条数（最多 UI_MAX_FILES）。
+ */
+static int scan_files(char pool[][UI_PATH_LEN],
+                      const char *const *exts, int n_ext, bool ci)
+{
+    int n = 0;
+
+    DIR *dir = opendir(SD_MOUNT_POINT);
+    if (dir == NULL) {
+        return 0;
+    }
+
+    struct dirent *ent;
+    struct stat    st;
+    while ((ent = readdir(dir)) != NULL && n < UI_MAX_FILES) {
+        if (ent->d_name[0] == '.') {
+            continue;                                   /* 隐藏项 */
+        }
+        if (ci) {
+            const char *dot = strrchr(ent->d_name, '.');
+            if (dot == NULL) {
+                continue;
+            }
+            bool ok = false;
+            for (int i = 0; i < n_ext; i++) {
+                if (strcasecmp(dot + 1, exts[i]) == 0) { ok = true; break; }
+            }
+            if (!ok) {
+                continue;
+            }
+        } else if (!ext_match(ent->d_name, exts, n_ext)) {
+            continue;                                   /* 扩展名不符 */
+        }
+
+        char path[UI_PATH_LEN];
+        /* 手工拼接路径：GCC 看不见运行时长度检查，用 snprintf 会报
+         * -Wformat-truncation（d_name 最多 255 字节）。 */
+        size_t bn = strlen(SD_MOUNT_POINT);
+        size_t fn = strlen(ent->d_name);
+        if (bn + 1 + fn >= sizeof(path)) {
+            continue;                                   /* 名字太长，跳过 */
+        }
+        memcpy(path, SD_MOUNT_POINT, bn);
+        path[bn] = '/';
+        memcpy(path + bn + 1, ent->d_name, fn + 1);     /* 连 '\0' 一起拷 */
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            continue;                                   /* 跳过目录 */
+        }
+        strcpy(pool[n], path);
+        n++;
+    }
+    closedir(dir);
+
+    qsort(pool, n, UI_PATH_LEN, cmp_by_name);
+    return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* 页2 音乐：播放控制                                                  */
+/* ------------------------------------------------------------------ */
+
+/* 某"行"进入播放态：高亮 + 图标 STOP */
+static void mark_row_playing(lv_obj_t *row)
+{
+    lv_obj_set_style_bg_color(row, lv_color_hex(COL_ROW_ACTIVE),
+                              LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_t *icon = lv_obj_get_child(row, 0);
+    if (icon != NULL) {
+        lv_img_set_src(icon, LV_SYMBOL_STOP);
+    }
+}
+
+/* 某"行"退出播放态：图标 PLAY + 清掉本地样式（恢复默认配色） */
+static void clear_row_playing(lv_obj_t *row)
+{
+    lv_obj_remove_local_style_prop(row, LV_STYLE_BG_COLOR,
+                                   LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_t *icon = lv_obj_get_child(row, 0);
+    if (icon != NULL) {
+        lv_img_set_src(icon, LV_SYMBOL_PLAY);
+    }
+}
+
+/*
+ * 点击音频行：
+ *   点"正在播放"的行 -> 停止；点其他行 -> 停旧的、异步播放新的并高亮。
+ * pcm5101_play_file() 立即返回，实际播放走 audio player 自己的任务。
+ */
+static void audio_row_cb(lv_event_t *e)
+{
+    lv_obj_t   *row  = lv_event_get_target(e);
+    const char *path = lv_event_get_user_data(e);
+
+    if (row == s_playing_row) {
+        pcm5101_stop();
+        clear_row_playing(row);
+        s_playing_row = NULL;
+        return;
+    }
+
+    if (s_playing_row != NULL) {
+        clear_row_playing(s_playing_row);
+        s_playing_row = NULL;
+    }
+    pcm5101_stop();                     /* 相当于"暂停旧的"再切歌 */
+
+    if (pcm5101_play_file(path) != ESP_OK) {
+        ESP_LOGE(TAG, "play failed: %s", path);
+        return;
+    }
+    s_playing_row = row;
+    strncpy(s_playing_path, path, sizeof(s_playing_path) - 1);
+    s_playing_path[sizeof(s_playing_path) - 1] = '\0';
+    mark_row_playing(row);
+}
+
+/* 周期（400ms）检查播放状态：播完/停止后自动去掉行高亮 */
+static void audio_poll_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if (s_playing_row != NULL && !pcm5101_is_playing()) {
+        clear_row_playing(s_playing_row);
+        s_playing_row = NULL;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 页3 图库：预览浮层                                                  */
+/* ------------------------------------------------------------------ */
+
+/* 点浮层任意处关闭预览 */
+static void preview_close_cb(lv_event_t *e)
+{
+    lv_obj_t *o = lv_event_get_user_data(e);
+    if (o == s_preview) {
+        s_preview = NULL;
+    }
+    lv_obj_del(o);
+}
+
+static void show_preview(const char *path);   /* 后置定义，先声明 */
+
+/* 点击图片行：打开全屏预览（尺寸超过视区则等比缩小） */
+static void img_row_cb(lv_event_t *e)
+{
+    show_preview((const char *)lv_event_get_user_data(e));
+}
+
+static void show_preview(const char *path)
+{
+    /* 已开着就先关掉，保证只有一个预览 */
+    if (s_preview != NULL) {
+        lv_obj_del(s_preview);
+        s_preview = NULL;
+    }
+
+    /* 覆盖层：铺满屏幕，裁成圆形 */
+    lv_obj_t *o = lv_obj_create(lv_layer_top());
+    s_preview = o;
+    lv_obj_set_size(o, SPD2010_LCD_WIDTH, SPD2010_LCD_HEIGHT);
+    lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_clip_corner(o, true, 0);
+    lv_obj_set_style_bg_color(o, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(o, 0, 0);
+
+    /*
+     * LVGL 图片源路径必须带上它的 stdio 文件系统"驱动盘符"
+     * (CONFIG_LV_FS_STDIO_LETTER 'A')：POSIX 路径 /sdcard/x.jpg -> A:/sdcard/x.jpg。
+     * 注意 lv_img 只保留字符串指针，解码在真正绘制时才发生，所以 src 必须
+     * 放在 static 缓冲里（s_preview_src），不能用栈上临时字符串。
+     */
+    snprintf(s_preview_src, sizeof(s_preview_src), "A:%s", path);
+
+    /* 图片本体（真正的解码发生在首次绘制之时） */
+    lv_obj_t *img = lv_img_create(o);
+    lv_img_set_src(img, s_preview_src);
+
+    /* 读真实宽高，最长边超过视区则等比缩小到 UI_PREVIEW_SIZE */
+    lv_img_header_t hdr;
+    if (lv_img_decoder_get_info(s_preview_src, &hdr) == LV_RES_OK &&
+        hdr.w > 0 && hdr.h > 0) {
+        uint32_t bigger = (hdr.w > hdr.h) ? hdr.w : hdr.h;
+        if (bigger > UI_PREVIEW_SIZE) {
+            lv_img_set_zoom(img, (UI_PREVIEW_SIZE * 256) / bigger);
+        }
+    }
+    lv_obj_clear_flag(img, LV_OBJ_FLAG_CLICKABLE);      /* 点击穿透到浮层 */
+    lv_obj_center(img);
+
+    /* 顶部关闭图标 */
+    lv_obj_t *close_lbl = lv_label_create(o);
+    lv_label_set_text(close_lbl, LV_SYMBOL_CLOSE);
+    lv_obj_set_style_text_color(close_lbl, lv_color_hex(COL_TEXT_DIM), 0);
+    lv_obj_set_style_text_font(close_lbl, &lv_font_montserrat_16, 0);
+    lv_obj_align(close_lbl, LV_ALIGN_TOP_MID, 0, 66);
+
+    /* 底部文件名 */
+    lv_obj_t *name_lbl = lv_label_create(o);
+    lv_label_set_text(name_lbl, file_name_of(path));
+    lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(name_lbl, 250);
+    lv_obj_set_style_text_color(name_lbl, lv_color_hex(COL_TEXT_DIM), 0);
+    lv_obj_set_style_text_font(name_lbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_align(name_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(name_lbl, LV_ALIGN_BOTTOM_MID, 0, -60);
+
+    lv_obj_add_event_cb(o, preview_close_cb, LV_EVENT_CLICKED, o);
+}
+
+/* ------------------------------------------------------------------ */
+/* 两个列表的构建/刷新                                                 */
+/* ------------------------------------------------------------------ */
+
+/* 重新扫描并重建音频列表；每次进入该页时调用 */
+static void refresh_audio_list(void)
+{
+    lv_obj_clean(s_audio_list);
+    s_playing_row = NULL;               /* 列表被清空，旧的行指针失效 */
+
+    if (!sd_is_mounted()) {
+        lv_list_add_btn(s_audio_list, LV_SYMBOL_SD_CARD, "No SD card");
+        lv_label_set_text(s_audio_title, LV_SYMBOL_AUDIO " Music");
+        return;
+    }
+
+    int n = scan_files(s_a_paths, AUDIO_EXTS, 2, true);
+    if (n == 0) {
+        lv_list_add_btn(s_audio_list, LV_SYMBOL_AUDIO, "No audio files");
+    } else {
+        for (int i = 0; i < n; i++) {
+            lv_obj_t *row = lv_list_add_btn(s_audio_list, LV_SYMBOL_PLAY,
+                                            file_name_of(s_a_paths[i]));
+            lv_obj_add_event_cb(row, audio_row_cb, LV_EVENT_CLICKED, s_a_paths[i]);
+            /* 该文件正好还在播 -> 恢复高亮 */
+            if (s_playing_path[0] != '\0' &&
+                strcmp(s_playing_path, s_a_paths[i]) == 0 &&
+                pcm5101_is_playing()) {
+                s_playing_row = row;
+                mark_row_playing(row);
+            }
+        }
+    }
+    lv_label_set_text_fmt(s_audio_title, LV_SYMBOL_AUDIO " Music (%d)", n);
+}
+
+/* 重新扫描并重建图片列表；每次进入该页时调用 */
+static void refresh_img_list(void)
+{
+    lv_obj_clean(s_img_list);
+
+    if (!sd_is_mounted()) {
+        lv_list_add_btn(s_img_list, LV_SYMBOL_SD_CARD, "No SD card");
+        lv_label_set_text(s_img_title, LV_SYMBOL_IMAGE " Photos");
+        return;
+    }
+
+    int n = scan_files(s_i_paths, IMG_EXTS, 4, false);
+    if (n == 0) {
+        lv_list_add_btn(s_img_list, LV_SYMBOL_IMAGE, "No image files");
+    } else {
+        for (int i = 0; i < n; i++) {
+            lv_obj_t *row = lv_list_add_btn(s_img_list, LV_SYMBOL_IMAGE,
+                                            file_name_of(s_i_paths[i]));
+            lv_obj_add_event_cb(row, img_row_cb, LV_EVENT_CLICKED, s_i_paths[i]);
+        }
+    }
+    lv_label_set_text_fmt(s_img_title, LV_SYMBOL_IMAGE " Photos (%d)", n);
+}
+
+/* ------------------------------------------------------------------ */
+/* tileview 页切换                                                     */
+/* ------------------------------------------------------------------ */
+
+/* 页切换：更新指示点；进入列表页时重新扫描文件 */
+static void tile_change_cb(lv_event_t *e)
+{
+    lv_obj_t  *tv = lv_event_get_target(e);
+    lv_coord_t w  = lv_obj_get_content_width(tv);
+    if (w <= 0) {
+        return;
+    }
+
+    /* 当前页索引：用滚动"终止位置"计算（此时快照动画尚未结束，
+     * lv_obj_get_scroll_x 可能还停在半路），否则会算错页 */
+    lv_point_t end;
+    lv_obj_get_scroll_end(tv, &end);
+    uint32_t idx = ((uint32_t)end.x + (uint32_t)w / 2) / (uint32_t)w;
+    if (idx > 2) {
+        idx = 2;
+    }
+
+    for (int i = 0; i < 3; i++) {
+        lv_obj_set_style_bg_color(s_dots[i],
+                                  (i == (int)idx) ? lv_color_hex(COL_ACCENT)
+                                                  : lv_color_hex(COL_DOT_OFF),
+                                  0);
+    }
+
+    if (idx == 1) {
+        refresh_audio_list();
+    } else if (idx == 2) {
+        refresh_img_list();
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 页1 时钟 + IMU 定时刷新                                             */
+/* ------------------------------------------------------------------ */
+
+static void clock_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+
+    pcf85063_time_t tm;
+    esp_err_t err = pcf85063_get_time(&tm);
+    if (err != ESP_OK && !s_rtc_retry_done) {
+        s_rtc_retry_done = true;        /* 首次失败补一次初始化再试 */
+        pcf85063_init();
+        err = pcf85063_get_time(&tm);
+    }
+
+    if (err != ESP_OK) {
+        lv_label_set_text(s_time_label, "--:--:--");
+        lv_label_set_text(s_date_label, "RTC not ready");
+        return;
+    }
+
+    uint8_t wd = (tm.weekday <= 6) ? tm.weekday : 0;
+    lv_label_set_text_fmt(s_time_label, "%02u:%02u:%02u",
+                          tm.hour, tm.minute, tm.second);
+    lv_label_set_text_fmt(s_date_label, "%04u-%02u-%02u  %s",
+                          tm.year, tm.month, tm.day, WD_NAMES[wd]);
+}
+
+static void imu_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+
+    float ax, ay, az, gx, gy, gz, temp;
+
+    if (qmi8658_read_accel(&ax, &ay, &az) != ESP_OK) {
+        lv_label_set_text(s_imu_label, "IMU unavailable");
+        return;
+    }
+    if (qmi8658_read_gyro(&gx, &gy, &gz) != ESP_OK) {
+        gx = gy = gz = 0.0f;
+    }
+    if (qmi8658_read_temp(&temp) != ESP_OK) {
+        temp = 0.0f;
+    }
+
+    lv_label_set_text_fmt(s_imu_label,
+                          "ACC  %+.2f  %+.2f  %+.2f g\n"
+                          "GYRO %+.1f  %+.1f  %+.1f dps\n"
+                          "TEMP %+.1f C",
+                          ax, ay, az, gx, gy, gz, temp);
+}
+
+/* ------------------------------------------------------------------ */
+/* 界面构建                                                            */
+/* ------------------------------------------------------------------ */
+
+/* 页1：时钟 + IMU 数据 */
+static void build_clock_tile(lv_obj_t *tile)
+{
+    /* 大号时钟 */
+    s_time_label = lv_label_create(tile);
+    lv_obj_set_style_text_font(s_time_label, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(s_time_label, lv_color_hex(COL_TEXT), 0);
+    lv_label_set_text(s_time_label, "00:00:00");
+    lv_obj_align(s_time_label, LV_ALIGN_TOP_MID, 0, 92);
+
+    /* 日期 */
+    s_date_label = lv_label_create(tile);
+    lv_obj_set_style_text_font(s_date_label, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_date_label, lv_color_hex(COL_TEXT_DIM), 0);
+    lv_label_set_text(s_date_label, "-----");
+    lv_obj_align(s_date_label, LV_ALIGN_TOP_MID, 0, 150);
+
+    /* IMU 数据（三行小字） */
+    s_imu_label = lv_label_create(tile);
+    lv_obj_set_style_text_font(s_imu_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_imu_label, lv_color_hex(COL_ACCENT), 0);
+    lv_obj_set_style_text_align(s_imu_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(s_imu_label, "ACC  ---\nGYRO ---\nTEMP ---");
+    lv_obj_align(s_imu_label, LV_ALIGN_TOP_MID, 0, 208);
+}
+
+static void refresh_audio_list(void);
+static void refresh_img_list(void);
+
+/* 点击刷新按钮：重扫该页的 SD 卡文件列表 */
+static void refresh_btn_cb(lv_event_t *e)
+{
+    void (*refresh_fn)(void) = (void (*)(void))lv_event_get_user_data(e);
+    if (refresh_fn != NULL) {
+        refresh_fn();
+    }
+}
+
+/*
+ * 列表页（音乐/图库）通用构建：顶部标题 + 圆角列表面板 + 底部刷新按钮。
+ * 面板几何按圆形屏裁剪估算：宽 308、上沿 y=88、高 242，均落在圆内；
+ * 刷新按钮放在面板下方居中（y=334..366，避开底部页码圆点）。
+ * 首屏只放占位行，真正内容在进入该页（tile_change_cb）时扫描。
+ */
+static void build_list_tile(lv_obj_t *tile, lv_obj_t **title,
+                            lv_obj_t **list, const char *placeholder,
+                            void (*refresh_fn)(void))
+{
+    lv_obj_t *ttl = lv_label_create(tile);
+    lv_obj_set_style_text_font(ttl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(ttl, lv_color_hex(COL_ACCENT), 0);
+    lv_label_set_text(ttl, placeholder);
+    lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 42);
+    *title = ttl;
+
+    lv_obj_t *ls = lv_list_create(tile);
+    *list = ls;
+    lv_obj_set_width(ls, 308);
+    lv_obj_set_height(ls, 242);
+    lv_obj_align(ls, LV_ALIGN_TOP_MID, 0, 88);
+    lv_obj_set_style_bg_color(ls, lv_color_hex(COL_PANEL), 0);
+    lv_obj_set_style_radius(ls, 24, 0);
+    lv_obj_set_style_border_width(ls, 0, 0);
+    lv_obj_set_style_pad_all(ls, 8, 0);
+    lv_obj_set_style_text_font(ls, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(ls, lv_color_hex(COL_TEXT), 0);
+
+    /* 刷新按钮（圆形图标按钮）：手动重扫 SD 卡文件列表 */
+    lv_obj_t *btn = lv_btn_create(tile);
+    lv_obj_set_size(btn, 32, 32);
+    lv_obj_align(btn, LV_ALIGN_TOP_MID, 0, 334);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_all(btn, 0, 0);
+    lv_obj_add_event_cb(btn, refresh_btn_cb, LV_EVENT_CLICKED, (void *)refresh_fn);
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, LV_SYMBOL_REFRESH);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(COL_TEXT), 0);
+    lv_obj_center(lbl);
+}
+
+/* 底部三个页码指示点（画在 tileview 之上，不参与滚动） */
+static void build_dots(lv_obj_t *parent)
+{
+    for (int i = 0; i < 3; i++) {
+        s_dots[i] = lv_obj_create(parent);
+        lv_obj_set_size(s_dots[i], 10, 10);
+        lv_obj_align(s_dots[i], LV_ALIGN_BOTTOM_MID, (i - 1) * 24, -34);
+        lv_obj_set_style_radius(s_dots[i], LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_width(s_dots[i], 0, 0);
+        lv_obj_set_style_pad_all(s_dots[i], 0, 0);
+        lv_obj_clear_flag(s_dots[i], LV_OBJ_FLAG_SCROLLABLE |
+                                     LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(s_dots[i],
+                                  (i == 0) ? lv_color_hex(COL_ACCENT)
+                                           : lv_color_hex(COL_DOT_OFF),
+                                  0);
+        lv_obj_set_style_bg_opa(s_dots[i], LV_OPA_COVER, 0);
+    }
+}
+
+void ui_app_show(void)
+{
+    if (!lvgl_port_is_ready()) {
+        ESP_LOGE(TAG, "lvgl not initialized yet");
+        return;
+    }
+
+    lvgl_port_lock();
+
+    if (s_built) {
+        /* 已经建好（例如用户先跑过 ui demo）：直接切回主界面屏幕 */
+        lv_scr_load(s_ui_scr);
+        lvgl_port_unlock();
+        return;
+    }
+
+    /* 屏幕底色（画在默认屏幕上，深色便于确认屏正常） */
+    lv_obj_t *scr = lv_scr_act();
+    s_ui_scr = scr;
+    lv_obj_set_style_bg_color(scr, lv_color_hex(COL_BG), 0);
+
+    /* tileview：三页横向滑动（禁止回弹到上面的方向） */
+    s_tv = lv_tileview_create(scr);
+    lv_obj_set_style_bg_opa(s_tv, LV_OPA_TRANSP, 0);    /* 底色透给 scr */
+    lv_obj_set_scrollbar_mode(s_tv, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_event_cb(s_tv, tile_change_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t *t0 = lv_tileview_add_tile(s_tv, 0, 0, LV_DIR_HOR);
+    lv_obj_t *t1 = lv_tileview_add_tile(s_tv, 1, 0, LV_DIR_HOR);
+    lv_obj_t *t2 = lv_tileview_add_tile(s_tv, 2, 0, LV_DIR_HOR);
+
+    lv_obj_set_style_bg_opa(t0, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_opa(t1, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_opa(t2, LV_OPA_TRANSP, 0);
+
+    build_clock_tile(t0);
+    build_list_tile(t1, &s_audio_title, &s_audio_list, LV_SYMBOL_AUDIO " Music",
+                    refresh_audio_list);
+    build_list_tile(t2, &s_img_title, &s_img_list, LV_SYMBOL_IMAGE " Photos",
+                    refresh_img_list);
+    build_dots(scr);
+
+    /* 定时器：时钟 1s、IMU 500ms、播放状态 400ms（都在 LVGL 任务里回调） */
+    lv_timer_create(clock_timer_cb, 1000, NULL);
+    lv_timer_create(imu_timer_cb, 500, NULL);
+    lv_timer_create(audio_poll_cb, 400, NULL);
+    /* 立即刷一次，避免开屏前 1s 显示占位符 */
+    clock_timer_cb(NULL);
+    imu_timer_cb(NULL);
+
+    s_built = true;
+    lvgl_port_unlock();
+
+    ESP_LOGI(TAG, "UI pages ready: clock+imu / music / photos");
+}

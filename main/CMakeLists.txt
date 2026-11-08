@@ -29,6 +29,7 @@ idf_component_register(
         "services/ble.c"
         "services/wifi.c"
         "services/lvgl_port.c"
+        "services/ui_app.c"
     INCLUDE_DIRS
         "app"
         "framework"
