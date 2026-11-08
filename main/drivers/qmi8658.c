@@ -394,14 +394,16 @@ static esp_err_t qmi_config_tap(void)
         return err;
     }
 
-    /* Pass 2: alpha/gamma + peak/quiet thresholds (g^2 -> raw). */
+    /* Pass 2: alpha/gamma + peak/quiet thresholds (g^2 -> raw).
+     * 峰值阈值不能太高：1.5g^2 时轻敲桌面传到芯片的扰动常常不够，
+     * TAP 事件被 any-motion 掩盖。放宽到 1.2/0.35 */
     const float g = 9.80665f;
     float resolution = 0.001f * g * g;
     qmi_write_reg(REG_CAL1_L, (uint8_t)(0.0625f * 128.0f)); /* alpha */
     qmi_write_reg(REG_CAL1_H, (uint8_t)(0.25f * 128.0f));   /* gamma */
 
-    uint16_t peak_val = (uint16_t)((1.5f * g * g) / resolution);
-    uint16_t quiet_val = (uint16_t)((0.5f * g * g) / resolution);
+    uint16_t peak_val = (uint16_t)((1.2f * g * g) / resolution);
+    uint16_t quiet_val = (uint16_t)((0.35f * g * g) / resolution);
     qmi_write_reg(REG_CAL2_L, (uint8_t)(peak_val & 0xFF));
     qmi_write_reg(REG_CAL2_H, (uint8_t)((peak_val >> 8) & 0xFF));
     qmi_write_reg(REG_CAL3_L, (uint8_t)(quiet_val & 0xFF));
@@ -417,8 +419,11 @@ esp_err_t qmi8658_config_activity(void)
         return ESP_FAIL;
     }
 
-    /* Program motion + tap parameters. */
-    esp_err_t err = qmi_config_any_motion(mg_to_bytes(100.0f), 4);
+    /* Program motion + tap parameters.
+     * any-motion 阈值不能太低：100mg 时敲击/挪动几乎全部由它触发，
+     * tap/其它事件都被淹没，难以区分。250mg + 4 采样窗口（1kHz 下
+     * 约 4ms 持续投影）只对真实运动敏感。 */
+    esp_err_t err = qmi_config_any_motion(mg_to_bytes(250.0f), 4);
     if (err != ESP_OK) {
         return err;
     }
