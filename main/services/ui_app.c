@@ -489,11 +489,17 @@ static void imu_timer_cb(lv_timer_t *timer)
         temp = 0.0f;
     }
 
-    lv_label_set_text_fmt(s_imu_label,
-                          "ACC  %+.2f  %+.2f  %+.2f g\n"
-                          "GYRO %+.1f  %+.1f  %+.1f dps\n"
-                          "TEMP %+.1f C",
-                          ax, ay, az, gx, gy, gz, temp);
+    /* 注意：不要在这里用 lv_label_set_text_fmt 的 %f —— LVGL 内置 printf
+     * 在未开启 CONFIG_LV_SPRINTF_USE_FLOAT 时不支持浮点，会把 "f" 原样
+     * 打出来（乱码）。先用 IDF 的标准 snprintf 格式化整数/浮点即可。 */
+    char buf[96];
+    snprintf(buf, sizeof(buf),
+             "ACC  %+.2f  %+.2f  %+.2f g\n"
+             "GYRO %+.1f  %+.1f  %+.1f dps\n"
+             "TEMP %+.1f C",
+             (double)ax, (double)ay, (double)az,
+             (double)gx, (double)gy, (double)gz, (double)temp);
+    lv_label_set_text(s_imu_label, buf);
 }
 
 /* ------------------------------------------------------------------ */
@@ -519,7 +525,7 @@ static void build_clock_tile(lv_obj_t *tile)
 
     /* IMU 数据（三行小字） */
     s_imu_label = lv_label_create(tile);
-    lv_obj_set_style_text_font(s_imu_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_font(s_imu_label, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(s_imu_label, lv_color_hex(COL_ACCENT), 0);
     lv_obj_set_style_text_align(s_imu_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(s_imu_label, "ACC  ---\nGYRO ---\nTEMP ---");
