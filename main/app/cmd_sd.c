@@ -206,6 +206,20 @@ void sd_task(void *arg)
     bool last_raw = stable;            /* last raw sample */
     uint32_t stable_ms = 0;            /* how long last_raw has been constant */
 
+    /* 开机时卡就已经插好的情况：直接尝试挂载一次。
+     * 不能依赖下面的状态迁移分支 —— stable 初始即为 true，
+     * 条件 "raw != stable" 永远不成立，插卡挂载分支不会被触发，
+     * 卡会一直处于未挂载状态（直到手动 sd init 或重新插拔）。 */
+    if (stable) {
+        ESP_LOGI(TAG, "card present at boot, mounting...");
+        if (sd_init() == ESP_OK) {
+            ESP_LOGI(TAG, "mounted, size=%lu MB",
+                     (unsigned long)sd_card_size_mb());
+        } else {
+            ESP_LOGW(TAG, "boot mount failed, insert/remove or run 'sd init' to retry");
+        }
+    }
+
     while (1) {
         bool raw = sd_card_present();
 
