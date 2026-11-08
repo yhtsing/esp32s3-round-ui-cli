@@ -62,6 +62,9 @@ static const app_task_desc_t g_tasks[] = {
     /* WiFi：开机初始化并自动连接已保存的热点 */
     { .entry = wifi_task, .name = "wifi", .stack_size = WIFI_TASK_STACK_SIZE,
       .priority = WIFI_TASK_PRIORITY, .arg = NULL },
+    /* 天气：联网后自动拉取实时天气（时钟页显示） */
+    { .entry = weather_task, .name = "wth", .stack_size = WEATHER_TASK_STACK_SIZE,
+      .priority = WEATHER_TASK_PRIORITY, .arg = NULL },
 };
 
 /*

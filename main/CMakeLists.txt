@@ -14,6 +14,7 @@ idf_component_register(
         "app/cmd_ui.c"
         "app/cmd_ble.c"
         "app/cmd_wifi.c"
+        "app/cmd_weather.c"
         "framework/commands.c"
         "framework/cli.c"
         "drivers/i2c_bus.c"
@@ -29,6 +30,7 @@ idf_component_register(
         "services/ble.c"
         "services/wifi.c"
         "services/time_sync.c"
+        "services/weather.c"
         "services/lvgl_port.c"
         "services/ui_app.c"
     INCLUDE_DIRS
@@ -39,4 +41,5 @@ idf_component_register(
         "services"
     REQUIRES
         console driver esp_adc fatfs sdmmc esp_lcd
-        chmorgan__esp-audio-player lvgl bt nvs_flash esp_wifi esp_netif lwip)
+        chmorgan__esp-audio-player lvgl bt nvs_flash esp_wifi esp_netif lwip
+        esp_http_client json mbedtls)

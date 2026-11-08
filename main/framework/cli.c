@@ -84,6 +84,7 @@ void cli_task(void *arg)
     lvgl_port_register_commands();
     ble_register_commands();
     wifi_register_commands();
+    weather_register_commands();
 
     /* 启动 REPL：控制台内部任务开始读取并执行命令 */
     ESP_ERROR_CHECK(esp_console_start_repl(repl));

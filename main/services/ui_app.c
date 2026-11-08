@@ -39,6 +39,8 @@
 #include "qmi8658.h"
 #include "pcm5101.h"
 #include "sd_card.h"
+#include "weather.h"
+#include "wifi.h"   /* wifi_is_connected：天气行需要知道联网状态 */
 
 static const char *TAG = "ui_app";
 
@@ -58,6 +60,7 @@ static const char *TAG = "ui_app";
 #define COL_TEXT_DIM      0x8A97A5    /* 弱化文字 */
 #define COL_DOT_OFF       0x3A4450    /* 未选中的页码点 */
 #define COL_ROW_ACTIVE    0x083A4C    /* 正在播放的行 */
+#define COL_WEATHER       0xFFC860    /* 天气行（暖黄，与 IMU 青色区分） */
 
 /* 音频扩展名（大小写不敏感）/ 图片扩展名（图片须为小写：
  * LVGL 的 SJPG/PNG/BMP 解码器内部用 strcmp 区分大小写识别扩展名，
@@ -81,6 +84,7 @@ static lv_obj_t *s_dots[3];           /* 底部页码指示点 */
 static lv_obj_t *s_time_label;
 static lv_obj_t *s_date_label;
 static lv_obj_t *s_imu_label;
+static lv_obj_t *s_weather_label;   /* 时钟页底部：城市 + 天气 */
 static bool      s_rtc_retry_done;    /* RTC 失败时补 init 只做一次 */
 
 /* 页2 音乐 */
@@ -444,6 +448,33 @@ static void tile_change_cb(lv_event_t *e)
 }
 
 /* ------------------------------------------------------------------ */
+/* 天气显示（读后台任务的快照）                                        */
+/* ------------------------------------------------------------------ */
+
+/* 30s 刷一次快照；数据未就绪时显示占位 */
+static void weather_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+
+    weather_snapshot_t s;
+    char buf[96];
+
+    if (!weather_get_snapshot(&s) || s.place[0] == '\0' ||
+        !wifi_is_connected()) {
+        lv_label_set_text(s_weather_label, "weather  --");
+        return;
+    }
+
+    snprintf(buf, sizeof(buf),
+             "%s  %+.1fC\n"
+             "%s  %d%%  %+.0fkm/h",
+             s.place, s.temp_c,
+             weather_code_desc(s.code), s.humidity,
+             (double)s.wind_kmh);
+    lv_label_set_text(s_weather_label, buf);
+}
+
+/* ------------------------------------------------------------------ */
 /* 页1 时钟 + IMU 定时刷新                                             */
 /* ------------------------------------------------------------------ */
 
@@ -460,16 +491,23 @@ static void clock_timer_cb(lv_timer_t *timer)
     }
 
     if (err != ESP_OK) {
-        lv_label_set_text(s_time_label, "--:--:--");
+        lv_label_set_text(s_time_label, "--:--");
         lv_label_set_text(s_date_label, "RTC not ready");
         return;
     }
 
     uint8_t wd = (tm.weekday <= 6) ? tm.weekday : 0;
-    lv_label_set_text_fmt(s_time_label, "%02u:%02u:%02u",
-                          tm.hour, tm.minute, tm.second);
-    lv_label_set_text_fmt(s_date_label, "%04u-%02u-%02u  %s",
-                          tm.year, tm.month, tm.day, WD_NAMES[wd]);
+    /* 只显示时:分（硬币面上的 48px 大字），秒不显示；
+     * 分钟没变化就跳过 set_text，避免每秒一次无谓重绘 */
+    static uint8_t last_h = 0xFF, last_m = 0xFF;
+    if (tm.hour != last_h || tm.minute != last_m) {
+        last_h = tm.hour;
+        last_m = tm.minute;
+        lv_label_set_text_fmt(s_time_label, "%02u:%02u",
+                              tm.hour, tm.minute);
+        lv_label_set_text_fmt(s_date_label, "%04u-%02u-%02u  %s",
+                              tm.year, tm.month, tm.day, WD_NAMES[wd]);
+    }
 }
 
 static void imu_timer_cb(lv_timer_t *timer)
@@ -513,12 +551,12 @@ static void build_clock_tile(lv_obj_t *tile)
     s_time_label = lv_label_create(tile);
     lv_obj_set_style_text_font(s_time_label, &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_color(s_time_label, lv_color_hex(COL_TEXT), 0);
-    lv_label_set_text(s_time_label, "00:00:00");
+    lv_label_set_text(s_time_label, "00:00");
     lv_obj_align(s_time_label, LV_ALIGN_TOP_MID, 0, 92);
 
     /* 日期 */
     s_date_label = lv_label_create(tile);
-    lv_obj_set_style_text_font(s_date_label, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(s_date_label, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(s_date_label, lv_color_hex(COL_TEXT_DIM), 0);
     lv_label_set_text(s_date_label, "-----");
     lv_obj_align(s_date_label, LV_ALIGN_TOP_MID, 0, 150);
@@ -530,6 +568,16 @@ static void build_clock_tile(lv_obj_t *tile)
     lv_obj_set_style_text_align(s_imu_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(s_imu_label, "ACC  ---\nGYRO ---\nTEMP ---");
     lv_obj_align(s_imu_label, LV_ALIGN_TOP_MID, 0, 208);
+
+    /* 天气（时钟页底部两行：城市+气温 / 天况+湿度+风速）。
+     * 20px 暖黄色，与 IMU（20px 青色）视觉区分；数据由天气后台
+     * 任务拉取，这里每 30s 读一次快照。 */
+    s_weather_label = lv_label_create(tile);
+    lv_obj_set_style_text_font(s_weather_label, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(s_weather_label, lv_color_hex(COL_WEATHER), 0);
+    lv_obj_set_style_text_align(s_weather_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(s_weather_label, "weather  --");
+    lv_obj_align(s_weather_label, LV_ALIGN_TOP_MID, 0, 296);
 }
 
 static void refresh_audio_list(void);
@@ -649,13 +697,15 @@ void ui_app_show(void)
                     refresh_img_list);
     build_dots(scr);
 
-    /* 定时器：时钟 1s、IMU 500ms、播放状态 400ms（都在 LVGL 任务里回调） */
+    /* 定时器：时钟 1s、IMU 500ms、天气 30s、播放状态 400ms（都在 LVGL 任务里回调） */
     lv_timer_create(clock_timer_cb, 1000, NULL);
     lv_timer_create(imu_timer_cb, 500, NULL);
+    lv_timer_create(weather_timer_cb, 30000, NULL);
     lv_timer_create(audio_poll_cb, 400, NULL);
     /* 立即刷一次，避免开屏前 1s 显示占位符 */
     clock_timer_cb(NULL);
     imu_timer_cb(NULL);
+    weather_timer_cb(NULL);
 
     s_built = true;
     lvgl_port_unlock();

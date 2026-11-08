@@ -38,6 +38,10 @@
 #define WIFI_TASK_STACK_SIZE          (4 * 1024)
 #define WIFI_TASK_PRIORITY            2
 
+/* 天气任务：后台 HTTP 拉取实时天气（TLS 握手栈要大） */
+#define WEATHER_TASK_STACK_SIZE       (10 * 1024)
+#define WEATHER_TASK_PRIORITY         2
+
 /* 各任务入口函数（实现见对应的 app/cmd_*.c） */
 void battery_task(void *arg);    /* cmd_battery.c */
 void pcf85063_task(void *arg);   /* cmd_rtc.c     */
@@ -45,3 +49,4 @@ void qmi8658_task(void *arg);    /* cmd_imu.c     */
 void sd_task(void *arg);         /* cmd_sd.c      */
 void lvgl_start_task(void *arg); /* cmd_ui.c      */
 void wifi_task(void *arg);       /* cmd_wifi.c    */
+void weather_task(void *arg);    /* cmd_weather.c */

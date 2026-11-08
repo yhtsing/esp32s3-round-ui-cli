@@ -291,6 +291,11 @@ static esp_err_t wifi_ensure_init(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
 
+    /* 关闭 modem 省电模式：默认的周期性休眠会让 TLS/DNS 等操作
+     * 偶发出现好几秒的延迟甚至建连超时（天气/SNTP 都受过影响）。
+     * 代价是 WiFi 功耗略升，换取联网操作时延稳定。 */
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+
     s_wifi_ready = true;
     ESP_LOGI(TAG, "WiFi STA initialized");
     return ESP_OK;

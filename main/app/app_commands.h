@@ -28,3 +28,4 @@ void spd2010_register_commands(void);  /* lcd  显示屏/触摸 */
 void lvgl_port_register_commands(void);/* ui   LVGL 界面 */
 void ble_register_commands(void);      /* ble  蓝牙 */
 void wifi_register_commands(void);     /* wifi 无线网络 */
+void weather_register_commands(void);  /* weather 天气（时钟页显示） */
