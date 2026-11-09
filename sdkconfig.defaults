@@ -75,3 +75,7 @@ CONFIG_LV_FONT_MONTSERRAT_48=y
 # Widgets demo (used by the lcd ui command); do NOT build all examples
 CONFIG_LV_USE_DEMO_WIDGETS=y
 # CONFIG_LV_BUILD_EXAMPLES is not set
+# TinyUSB device: expose the SD card as a USB Mass Storage (U disk) to the PC.
+# Enabled at build time; the MSC driver is only installed at runtime when the
+# user switches to USB-disk mode from the UI (see services/usb_msc.c).
+CONFIG_TINYUSB_MSC_ENABLED=y

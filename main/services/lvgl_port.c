@@ -81,7 +81,8 @@ static void rounder_cb(lv_disp_drv_t *drv, lv_area_t *area)
  * 真正在这里通知 LVGL "这块缓冲可以复用了"（取代 flush_cb 里的同步通知）。
  * 在注册回调之前（面板初始化阶段也可能产色）或面板尚未挂接到 LVGL 时不动作。 */
 static bool IRAM_ATTR notify_lvgl_flush_ready(esp_lcd_panel_io_handle_t panel_io,
-                                              void *edata, void *user_ctx)
+                                              esp_lcd_panel_io_event_data_t *edata,
+                                              void *user_ctx)
 {
     (void)panel_io;
     (void)edata;

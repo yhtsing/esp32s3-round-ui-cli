@@ -1,0 +1,6 @@
+## IDF Component Manager Manifest File
+## 依赖：用 esp_tinyusb 的 MSC 类，把 SD 卡作为 U 盘暴露给 PC。
+dependencies:
+  espressif/esp_tinyusb:
+    version: "^2.0.0"
+  idf: ">=5.0"

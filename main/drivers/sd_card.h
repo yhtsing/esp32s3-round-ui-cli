@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include "esp_err.h"
 #include "sdmmc_cmd.h"
+#include "driver/sdmmc_host.h"
 
 /**
  * @brief SD card (SDMMC, 1-bit mode) driver with FAT filesystem.
@@ -59,5 +60,15 @@ uint32_t sd_card_size_mb(void);
 /** @brief Raw card handle (NULL if not mounted); for sdmmc_card_print_info(). */
 sdmmc_card_t *sd_get_card(void);
 
+/**
+ * @brief 填充本板的 SDMMC 主机配置（1 位总线、默认频率）。
+ *        usb_msc 模块复用它，保证与 FATFS 挂载时的总线参数一致。
+ */
+void sd_fill_host_config(sdmmc_host_t *host);
+
+/**
+ * @brief 填充本板的 SDMMC 槽配置（CLK/CMD/D0，1 位，内部上拉）。
+ */
+void sd_fill_slot_config(sdmmc_slot_config_t *slot);
 
 

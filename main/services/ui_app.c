@@ -1,5 +1,5 @@
 /*
- * ui_app.c - 圆形屏应用主界面：三页横向滑动（tileview）
+ * ui_app.c - 圆形屏应用主界面：四页横向滑动（tileview），默认停在时钟页
  * ============================================================================
  *   页1 时间 + IMU：每 1s 读 PCF85063 更新时钟，每 500ms 读 QMI8658 更新数据，
  *                   每 30s 读电池电压（多次采样取平均，变化才刷新）
@@ -10,7 +10,8 @@
  *                   与 LVGL 解码器识别规则一致），点击行进入全屏预览
  *                   （超尺寸自动等比缩小），点击关闭
  *
- * 页面切换用 tileview（横向拖拽），屏幕下方有三个圆点指示当前页。
+ * 页序：0=USB 模式切换  1=时钟(默认显示)  2=音乐  3=图库
+ * 页面切换用 tileview（横向拖拽），屏幕下方有四个圆点指示当前页。
  * SD 卡文件列表在"进入对应页"时刷新（tile 切换即重新扫描），最多
  * UI_MAX_FILES 个，按文件名排序。音频/图片两个列表各用一份数组，避免页间串扰。
  *
@@ -44,6 +45,7 @@
 #include "battery.h"   /* battery_read_voltage_mv：显示当前电量 */
 #include "weather.h"
 #include "wifi.h"   /* wifi_is_connected：天气行需要知道联网状态 */
+#include "usb_msc.h"  /* USB U 盘 / APP 模式切换（第 4 页） */
 
 static const char *TAG = "ui_app";
 
@@ -80,8 +82,10 @@ static const char *WD_NAMES[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat
 static bool s_built;                  /* 界面已创建（防重复构建） */
 static lv_obj_t *s_ui_scr;            /* 主界面对应的屏幕（默认屏） */
 
+#define UI_PAGE_COUNT   4             /* 页数：时钟 / 音乐 / 图库 / 模式 */
+
 static lv_obj_t *s_tv;                /* tileview 根对象 */
-static lv_obj_t *s_dots[3];           /* 底部页码指示点 */
+static lv_obj_t *s_dots[UI_PAGE_COUNT]; /* 底部页码指示点 */
 
 /* 页1 时间 + IMU */
 static lv_obj_t *s_batt_label;      /* 时间上方：当前电量（小字） */
@@ -104,6 +108,12 @@ static lv_obj_t *s_img_list;
 static char      s_i_paths[UI_MAX_FILES][UI_PATH_LEN];
 static lv_obj_t *s_preview;           /* 全屏预览浮层（NULL=未打开） */
 static char      s_preview_src[UI_PATH_LEN + 8];  /* "A:/sdcard/xxx" 形式的 LVGL 路径 */
+
+/* 页4 模式切换（USB U盘 / APP） */
+static lv_obj_t *s_mode_status;       /* 当前模式文字 */
+static lv_obj_t *s_mode_btn;          /* 切换按钮 */
+static lv_obj_t *s_mode_btn_label;    /* 按钮文字 */
+static lv_obj_t *s_confirm_box;       /* 确认弹窗（msgbox） */
 
 /* ------------------------------------------------------------------ */
 /* 小工具                                                              */
@@ -365,6 +375,13 @@ static void refresh_audio_list(void)
     lv_obj_clean(s_audio_list);
     s_playing_row = NULL;               /* 列表被清空，旧的行指针失效 */
 
+    /* U 盘模式：SD 卡交给 PC，固件不能访问 */
+    if (usb_msc_get_mode() == USB_MSC_MODE_DISK) {
+        lv_list_add_btn(s_audio_list, LV_SYMBOL_USB, "USB disk mode (SD busy)");
+        lv_label_set_text(s_audio_title, LV_SYMBOL_AUDIO " Music");
+        return;
+    }
+
     if (!sd_is_mounted()) {
         lv_list_add_btn(s_audio_list, LV_SYMBOL_SD_CARD, "No SD card");
         lv_label_set_text(s_audio_title, LV_SYMBOL_AUDIO " Music");
@@ -395,6 +412,13 @@ static void refresh_audio_list(void)
 static void refresh_img_list(void)
 {
     lv_obj_clean(s_img_list);
+
+    /* U 盘模式：SD 卡交给 PC，固件不能访问 */
+    if (usb_msc_get_mode() == USB_MSC_MODE_DISK) {
+        lv_list_add_btn(s_img_list, LV_SYMBOL_USB, "USB disk mode (SD busy)");
+        lv_label_set_text(s_img_title, LV_SYMBOL_IMAGE " Photos");
+        return;
+    }
 
     if (!sd_is_mounted()) {
         lv_list_add_btn(s_img_list, LV_SYMBOL_SD_CARD, "No SD card");
@@ -433,20 +457,21 @@ static void tile_change_cb(lv_event_t *e)
     lv_point_t end;
     lv_obj_get_scroll_end(tv, &end);
     uint32_t idx = ((uint32_t)end.x + (uint32_t)w / 2) / (uint32_t)w;
-    if (idx > 2) {
-        idx = 2;
+    if (idx > UI_PAGE_COUNT - 1) {
+        idx = UI_PAGE_COUNT - 1;
     }
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < UI_PAGE_COUNT; i++) {
         lv_obj_set_style_bg_color(s_dots[i],
                                   (i == (int)idx) ? lv_color_hex(COL_ACCENT)
                                                   : lv_color_hex(COL_DOT_OFF),
                                   0);
     }
 
-    if (idx == 1) {
+    /* 页序：0=模式 1=时钟 2=音乐 3=图库 */
+    if (idx == 2) {
         refresh_audio_list();
-    } else if (idx == 2) {
+    } else if (idx == 3) {
         refresh_img_list();
     }
 }
@@ -706,21 +731,177 @@ static void build_list_tile(lv_obj_t *tile, lv_obj_t **title,
 /* 底部三个页码指示点（画在 tileview 之上，不参与滚动） */
 static void build_dots(lv_obj_t *parent)
 {
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < UI_PAGE_COUNT; i++) {
         s_dots[i] = lv_obj_create(parent);
         lv_obj_set_size(s_dots[i], 10, 10);
-        lv_obj_align(s_dots[i], LV_ALIGN_BOTTOM_MID, (i - 1) * 24, -34);
+        /* 以中心为基准，均匀分布；4 个点时用 half 偏移居中 */
+        lv_obj_align(s_dots[i], LV_ALIGN_BOTTOM_MID,
+                     (i - (UI_PAGE_COUNT - 1) / 2) * 24, -34);
         lv_obj_set_style_radius(s_dots[i], LV_RADIUS_CIRCLE, 0);
         lv_obj_set_style_border_width(s_dots[i], 0, 0);
         lv_obj_set_style_pad_all(s_dots[i], 0, 0);
         lv_obj_clear_flag(s_dots[i], LV_OBJ_FLAG_SCROLLABLE |
                                      LV_OBJ_FLAG_CLICKABLE);
+        /* 默认显示第 1 页（时钟），故高亮第 1 个点 */
         lv_obj_set_style_bg_color(s_dots[i],
-                                  (i == 0) ? lv_color_hex(COL_ACCENT)
+                                  (i == 1) ? lv_color_hex(COL_ACCENT)
                                            : lv_color_hex(COL_DOT_OFF),
                                   0);
         lv_obj_set_style_bg_opa(s_dots[i], LV_OPA_COVER, 0);
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* 页4：模式切换（APP 固件 <-> USB U盘）                              */
+/* ------------------------------------------------------------------ */
+
+/* 根据当前模式刷新状态文字与按钮文字。 */
+static void mode_refresh_ui(void)
+{
+    bool disk = (usb_msc_get_mode() == USB_MSC_MODE_DISK);
+    if (s_mode_status != NULL) {
+        lv_label_set_text(s_mode_status,
+                          disk ? "USB Disk mode" : "App mode");
+        lv_obj_set_style_text_color(s_mode_status,
+                                    lv_color_hex(disk ? COL_WEATHER : COL_ACCENT), 0);
+    }
+    if (s_mode_btn_label != NULL) {
+        lv_label_set_text(s_mode_btn_label,
+                          disk ? LV_SYMBOL_LEFT " Back to App"
+                               : LV_SYMBOL_UPLOAD " USB Disk");
+    }
+}
+
+/* 确认弹窗（YES/NO）。回调里执行真正的模式切换。 */
+static void confirm_yes_cb(lv_event_t *e);
+
+/*
+ * 弹出“确认切换”对话框。disk_target=true 表示要切到 U 盘模式。
+ * 用一个静态变量暂存目标，供 YES 回调读取。
+ */
+static bool s_switch_to_disk_target;
+static void mode_show_confirm(bool to_disk)
+{
+    if (s_confirm_box != NULL) {
+        return;   /* 已经有一个弹窗 */
+    }
+    s_switch_to_disk_target = to_disk;
+
+    static const char *btns[] = { "Yes", "No", "" };
+    s_confirm_box = lv_msgbox_create(NULL, "Switch mode",
+                                     to_disk ? "Enter USB Disk mode?\n" \
+                                               "The USB serial console will\n" \
+                                               "disappear; the SD card will\n" \
+                                               "be shared with the PC.\n" \
+                                               "Music/Photos pages pause."
+                                             : "Back to App mode?\n" \
+                                               "The SD card returns to the\n" \
+                                               "firmware; USB serial console\n" \
+                                               "will be available again.",
+                                     btns, false);
+    lv_obj_set_style_text_font(s_confirm_box, &lv_font_montserrat_14, 0);
+    /* 文字区字体 */
+    lv_obj_t *txt = lv_msgbox_get_text(s_confirm_box);
+    if (txt) {
+        lv_obj_set_style_text_font(txt, &lv_font_montserrat_14, 0);
+    }
+    lv_obj_add_event_cb(s_confirm_box, confirm_yes_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_center(s_confirm_box);
+}
+
+/* YES/NO 回调：YES 执行切换，然后关闭弹窗、刷新界面。 */
+static void confirm_yes_cb(lv_event_t *e)
+{
+    lv_obj_t *mbox = lv_event_get_current_target(e);
+    const char *txt = lv_msgbox_get_active_btn_text(mbox);
+    bool yes = (txt != NULL && strcmp(txt, "Yes") == 0);
+
+    /* 先关弹窗，避免切换过程中残留 */
+    lv_msgbox_close(mbox);
+    s_confirm_box = NULL;
+
+    if (!yes) {
+        return;
+    }
+
+    /* 切到 U 盘前：停止播放、关闭图片预览（释放 SD 占用）。
+     * 本轮已在 LVGL 锁内（回调由 LVGL 任务触发），可安全操作。 */
+    if (s_switch_to_disk_target) {
+        pcm5101_stop();
+        if (s_preview != NULL) {
+            lv_obj_del(s_preview);
+            s_preview = NULL;
+        }
+        usb_msc_enter_disk();
+    } else {
+        usb_msc_back_to_app();
+    }
+
+    mode_refresh_ui();
+
+    /* 若切回 APP 且当前停在音乐/图片页，刷新列表（SD 已重新挂载）。
+     * 用滚动位置判断当前页。 */
+    if (!s_switch_to_disk_target) {
+        lv_point_t end;
+        lv_obj_get_scroll_end(s_tv, &end);
+        lv_coord_t w = lv_obj_get_content_width(s_tv);
+        if (w > 0) {
+            uint32_t idx = ((uint32_t)end.x + (uint32_t)w / 2) / (uint32_t)w;
+            if (idx == 2) {          /* 页序：2=音乐 3=图库 */
+                refresh_audio_list();
+            } else if (idx == 3) {
+                refresh_img_list();
+            }
+        }
+    }
+}
+
+/* 模式页切换按钮回调：弹确认框。 */
+static void mode_btn_cb(lv_event_t *e)
+{
+    mode_show_confirm(usb_msc_get_mode() != USB_MSC_MODE_DISK);
+}
+
+/* 构建第 4 页。 */
+static void build_mode_tile(lv_obj_t *tile)
+{
+    lv_obj_t *ttl = lv_label_create(tile);
+    lv_obj_set_style_text_font(ttl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(ttl, lv_color_hex(COL_ACCENT), 0);
+    lv_label_set_text(ttl, LV_SYMBOL_USB " USB Mode");
+    lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 58);
+
+    /* 当前模式状态 */
+    s_mode_status = lv_label_create(tile);
+    lv_obj_set_style_text_font(s_mode_status, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(s_mode_status, lv_color_hex(COL_ACCENT), 0);
+    lv_label_set_text(s_mode_status, "App mode");
+    lv_obj_align(s_mode_status, LV_ALIGN_TOP_MID, 0, 120);
+
+    /* 说明文字 */
+    lv_obj_t *hint = lv_label_create(tile);
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(hint, lv_color_hex(COL_TEXT_DIM), 0);
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(hint,
+                      "USB Disk: PC can copy files\n"
+                      "to/from the SD card.\n\n"
+                      "App: SD card used by this device.");
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 165);
+
+    /* 大按钮 */
+    s_mode_btn = lv_btn_create(tile);
+    lv_obj_set_size(s_mode_btn, 220, 56);
+    lv_obj_set_style_radius(s_mode_btn, 28, 0);
+    lv_obj_set_style_bg_color(s_mode_btn, lv_color_hex(COL_PANEL), 0);
+    lv_obj_align(s_mode_btn, LV_ALIGN_TOP_MID, 0, 280);
+    lv_obj_add_event_cb(s_mode_btn, mode_btn_cb, LV_EVENT_CLICKED, NULL);
+
+    s_mode_btn_label = lv_label_create(s_mode_btn);
+    lv_obj_set_style_text_font(s_mode_btn_label, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_mode_btn_label, lv_color_hex(COL_TEXT), 0);
+    lv_label_set_text(s_mode_btn_label, LV_SYMBOL_UPLOAD " USB Disk");
+    lv_obj_center(s_mode_btn_label);
 }
 
 void ui_app_show(void)
@@ -744,26 +925,34 @@ void ui_app_show(void)
     s_ui_scr = scr;
     lv_obj_set_style_bg_color(scr, lv_color_hex(COL_BG), 0);
 
-    /* tileview：三页横向滑动（禁止回弹到上面的方向） */
+    /* tileview：四页横向滑动（禁止回弹到上面的方向）
+     * 页序：0=USB 模式  1=时钟(默认)  2=音乐  3=图库 */
     s_tv = lv_tileview_create(scr);
     lv_obj_set_style_bg_opa(s_tv, LV_OPA_TRANSP, 0);    /* 底色透给 scr */
     lv_obj_set_scrollbar_mode(s_tv, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_event_cb(s_tv, tile_change_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-    lv_obj_t *t0 = lv_tileview_add_tile(s_tv, 0, 0, LV_DIR_HOR);
-    lv_obj_t *t1 = lv_tileview_add_tile(s_tv, 1, 0, LV_DIR_HOR);
-    lv_obj_t *t2 = lv_tileview_add_tile(s_tv, 2, 0, LV_DIR_HOR);
+    lv_obj_t *t0 = lv_tileview_add_tile(s_tv, 0, 0, LV_DIR_HOR);  /* 模式 */
+    lv_obj_t *t1 = lv_tileview_add_tile(s_tv, 1, 0, LV_DIR_HOR);  /* 时钟 */
+    lv_obj_t *t2 = lv_tileview_add_tile(s_tv, 2, 0, LV_DIR_HOR);  /* 音乐 */
+    lv_obj_t *t3 = lv_tileview_add_tile(s_tv, 3, 0, LV_DIR_HOR);  /* 图库 */
 
     lv_obj_set_style_bg_opa(t0, LV_OPA_TRANSP, 0);
     lv_obj_set_style_bg_opa(t1, LV_OPA_TRANSP, 0);
     lv_obj_set_style_bg_opa(t2, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_opa(t3, LV_OPA_TRANSP, 0);
 
-    build_clock_tile(t0);
-    build_list_tile(t1, &s_audio_title, &s_audio_list, LV_SYMBOL_AUDIO " Music",
+    build_mode_tile(t0);
+    build_clock_tile(t1);
+    build_list_tile(t2, &s_audio_title, &s_audio_list, LV_SYMBOL_AUDIO " Music",
                     refresh_audio_list);
-    build_list_tile(t2, &s_img_title, &s_img_list, LV_SYMBOL_IMAGE " Photos",
+    build_list_tile(t3, &s_img_title, &s_img_list, LV_SYMBOL_IMAGE " Photos",
                     refresh_img_list);
     build_dots(scr);
+    mode_refresh_ui();
+
+    /* 默认显示时钟页（第 1 页，col=1），而不是模式切换页。 */
+    lv_obj_set_tile_id(s_tv, 1, 0, LV_ANIM_OFF);
 
     /* 定时器（都在 LVGL 任务里回调）：
      *   时钟 1s、IMU 500ms、电池 30s、播放状态 400ms；
@@ -782,5 +971,5 @@ void ui_app_show(void)
     s_built = true;
     lvgl_port_unlock();
 
-    ESP_LOGI(TAG, "UI pages ready: clock+imu / music / photos");
+    ESP_LOGI(TAG, "UI pages ready: usb-mode / clock+imu / music / photos");
 }

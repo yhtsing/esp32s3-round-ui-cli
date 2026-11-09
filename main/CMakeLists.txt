@@ -32,6 +32,7 @@ idf_component_register(
         "services/time_sync.c"
         "services/weather.c"
         "services/lvgl_port.c"
+        "services/usb_msc.c"
         "services/ui_app.c"
     INCLUDE_DIRS
         "app"
@@ -42,4 +43,4 @@ idf_component_register(
     REQUIRES
         console driver esp_adc fatfs sdmmc esp_lcd
         chmorgan__esp-audio-player lvgl bt nvs_flash esp_wifi esp_netif lwip
-        esp_http_client json mbedtls)
+        esp_http_client json mbedtls esp_tinyusb)
