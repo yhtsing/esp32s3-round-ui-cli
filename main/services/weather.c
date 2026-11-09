@@ -46,10 +46,14 @@ static const char *TAG = "weather";
     "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f" \
     "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
 
-/* 刷新节奏：正常每 30 分钟一次；未联网每 60 秒重试；失败 5 分钟后重试 */
+/* 刷新节奏：
+ *   - 正常：每 30 分钟一次；
+ *   - 未联网 / 未设地点：不主动刷新，一直等"联网成功"事件（见 wifi.c 会
+ *     调用 weather_trigger_refresh()）；
+ *   - 已联网但本次拉取失败：10 分钟后再重试。 */
 #define REFRESH_PERIOD_MS   (30 * 60 * 1000)
-#define NO_NET_RETRY_MS     (60 * 1000)
-#define FAIL_RETRY_MS       (5 * 60 * 1000)
+#define FAIL_RETRY_MS       (10 * 60 * 1000)
+#define IDLE_WAIT_MS        (24 * 60 * 60 * 1000)   /* 无网/无地点时"无限"等待 */
 
 #define HTTP_BUF_SIZE       8192
 
@@ -330,9 +334,11 @@ void weather_service_run(void)
         xEventGroupSetBits(s_evt, EV_FETCH);
     }
 
-    TickType_t wait = pdMS_TO_TICKS(NO_NET_RETRY_MS);
+    /* 首轮不主动刷新：没有地点或未联网时，等事件（WiFi 连上时 wifi.c 会
+     * 调用 weather_trigger_refresh()）即可。 */
+    TickType_t wait = pdMS_TO_TICKS(IDLE_WAIT_MS);
     for (;;) {
-        /* 等待"立即刷新"事件或超时周期；返回值不区分事件/超时 */
+        /* 等待"刷新"事件或超时；返回值不区分事件/超时 */
         xEventGroupWaitBits(s_evt, EV_FETCH, pdTRUE /* clear */,
                             pdFALSE, wait);
 
@@ -350,16 +356,20 @@ void weather_service_run(void)
             loc_lookup_internal(req_query, pick);
         }
 
-        /* 2) 刷新天气（刚选定地点 / 定时周期 / weather now 均走到这里） */
+        /* 2) 刷新天气。前置条件不满足就不刷，直接长期等事件：
+         *    - 没设地点：不刷（等 weather loc 选定后会触发事件）；
+         *    - 未联网：不刷（等 WiFi 拿到 IP 时 wifi.c 触发事件）。 */
         if (!s_loc_valid) {
-            wait = pdMS_TO_TICKS(REFRESH_PERIOD_MS);    /* 没地点就慢慢等 */
+            wait = pdMS_TO_TICKS(IDLE_WAIT_MS);
             continue;
         }
         if (!wifi_is_connected()) {
-            wait = pdMS_TO_TICKS(NO_NET_RETRY_MS);      /* 未联网：快速重试 */
+            wait = pdMS_TO_TICKS(IDLE_WAIT_MS);
             continue;
         }
 
+        /* 已联网且有地点：拉一次。成功则 30 分钟后再刷；
+         * 失败则 10 分钟后再试（超时唤醒后重新判断联网状态）。 */
         fetch_now();
         bool ok = false;
         portENTER_CRITICAL(&s_mux);

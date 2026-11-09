@@ -1,7 +1,9 @@
 /*
  * ui_app.c - 圆形屏应用主界面：三页横向滑动（tileview）
  * ============================================================================
- *   页1 时间 + IMU：每 1s 读 PCF85063 更新时钟，每 500ms 读 QMI8658 更新数据
+ *   页1 时间 + IMU：每 1s 读 PCF85063 更新时钟，每 500ms 读 QMI8658 更新数据，
+ *                   每 30s 读电池电压（多次采样取平均，变化才刷新）
+ *                   时间上方小字显示当前电池电压
  *   页2 音乐      ：扫描 /sdcard 根目录的 .mp3/.wav，点击行播放（pcm5101 异步
  *                   播放），播放中的行高亮 + 图标变 STOP，结束自动取消高亮
  *   页3 图库      ：扫描 /sdcard 根目录的 .jpg/.sjpg/.png/.bmp（小写扩展名，
@@ -39,6 +41,7 @@
 #include "qmi8658.h"
 #include "pcm5101.h"
 #include "sd_card.h"
+#include "battery.h"   /* battery_read_voltage_mv：显示当前电量 */
 #include "weather.h"
 #include "wifi.h"   /* wifi_is_connected：天气行需要知道联网状态 */
 
@@ -81,6 +84,7 @@ static lv_obj_t *s_tv;                /* tileview 根对象 */
 static lv_obj_t *s_dots[3];           /* 底部页码指示点 */
 
 /* 页1 时间 + IMU */
+static lv_obj_t *s_batt_label;      /* 时间上方：当前电量（小字） */
 static lv_obj_t *s_time_label;
 static lv_obj_t *s_date_label;
 static lv_obj_t *s_imu_label;
@@ -451,7 +455,11 @@ static void tile_change_cb(lv_event_t *e)
 /* 天气显示（读后台任务的快照）                                        */
 /* ------------------------------------------------------------------ */
 
-/* 30s 刷一次快照；数据未就绪时显示占位 */
+/*
+ * 天气显示：数据层后台自行刷新（联网后 30 分钟一次），这里只负责把快照
+ * 画到 label 上。按要求 UI 每 30 分钟读一次快照，且只有文本内容变化时才
+ * 真正调用 lv_label_set_text()，避免无谓重绘（本屏对撕裂较敏感）。
+ */
 static void weather_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
@@ -461,16 +469,23 @@ static void weather_timer_cb(lv_timer_t *timer)
 
     if (!weather_get_snapshot(&s) || s.place[0] == '\0' ||
         !wifi_is_connected()) {
-        lv_label_set_text(s_weather_label, "weather  --");
-        return;
+        snprintf(buf, sizeof(buf), "weather  --");
+    } else {
+        snprintf(buf, sizeof(buf),
+                 "%s  %+.1fC\n"
+                 "%s  %d%%  %+.0fkm/h",
+                 s.place, s.temp_c,
+                 weather_code_desc(s.code), s.humidity,
+                 (double)s.wind_kmh);
     }
 
-    snprintf(buf, sizeof(buf),
-             "%s  %+.1fC\n"
-             "%s  %d%%  %+.0fkm/h",
-             s.place, s.temp_c,
-             weather_code_desc(s.code), s.humidity,
-             (double)s.wind_kmh);
+    /* 内容没变就不刷新 label */
+    static char last[96];
+    if (strcmp(last, buf) == 0) {
+        return;
+    }
+    strncpy(last, buf, sizeof(last) - 1);
+    last[sizeof(last) - 1] = '\0';
     lv_label_set_text(s_weather_label, buf);
 }
 
@@ -540,6 +555,52 @@ static void imu_timer_cb(lv_timer_t *timer)
     lv_label_set_text(s_imu_label, buf);
 }
 
+/*
+ * 电池电压显示。
+ * 电池电压变化很慢，且单次 ADC 采样有抖动，所以：
+ *   - 定时器 30s 触发一次（见 ui_init 的 lv_timer_create）；
+ *   - 每次连续采样 BAT_SAMPLE_N 次取平均，抑制噪声；
+ *   - 只有算出的电压（按 0.1V 量化）变化时才刷新 label，避免无谓重绘。
+ */
+#define BAT_SAMPLE_N        8      /* 每次平均采样次数 */
+static void battery_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+
+    int sum = 0;
+    int cnt = 0;
+    for (int i = 0; i < BAT_SAMPLE_N; i++) {
+        int mv = battery_read_voltage_mv();
+        if (mv >= 0) {
+            sum += mv;
+            cnt++;
+        }
+    }
+
+    static int last_tenth_volt = -1;   /* 上次显示的电压(0.1V 为单位) */
+    char buf[24];
+
+    if (cnt == 0) {
+        /* 读不到电压：只在之前有正常值时提示一次 */
+        if (last_tenth_volt != -2) {
+            lv_label_set_text(s_batt_label, "BAT --");
+            last_tenth_volt = -2;
+        }
+        return;
+    }
+
+    int avg_mv = sum / cnt;
+    int tenth_volt = (avg_mv + 50) / 100;   /* 四舍五入到 0.1V */
+    if (tenth_volt == last_tenth_volt) {
+        return;   /* 电压没变化，不刷新 */
+    }
+    last_tenth_volt = tenth_volt;
+
+    snprintf(buf, sizeof(buf), LV_SYMBOL_BATTERY_FULL " %d.%dV",
+             tenth_volt / 10, tenth_volt % 10);
+    lv_label_set_text(s_batt_label, buf);
+}
+
 /* ------------------------------------------------------------------ */
 /* 界面构建                                                            */
 /* ------------------------------------------------------------------ */
@@ -547,6 +608,13 @@ static void imu_timer_cb(lv_timer_t *timer)
 /* 页1：时钟 + IMU 数据 */
 static void build_clock_tile(lv_obj_t *tile)
 {
+    /* 当前电量（小字，位于大时钟上方） */
+    s_batt_label = lv_label_create(tile);
+    lv_obj_set_style_text_font(s_batt_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_batt_label, lv_color_hex(COL_TEXT_DIM), 0);
+    lv_label_set_text(s_batt_label, LV_SYMBOL_BATTERY_FULL " --.-V");
+    lv_obj_align(s_batt_label, LV_ALIGN_TOP_MID, 0, 60);
+
     /* 大号时钟 */
     s_time_label = lv_label_create(tile);
     lv_obj_set_style_text_font(s_time_label, &lv_font_montserrat_48, 0);
@@ -571,7 +639,7 @@ static void build_clock_tile(lv_obj_t *tile)
 
     /* 天气（时钟页底部两行：城市+气温 / 天况+湿度+风速）。
      * 20px 暖黄色，与 IMU（20px 青色）视觉区分；数据由天气后台
-     * 任务拉取，这里每 30s 读一次快照。 */
+     * 任务拉取，这里每 30 分钟读一次快照（内容变化才刷新）。 */
     s_weather_label = lv_label_create(tile);
     lv_obj_set_style_text_font(s_weather_label, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(s_weather_label, lv_color_hex(COL_WEATHER), 0);
@@ -697,15 +765,19 @@ void ui_app_show(void)
                     refresh_img_list);
     build_dots(scr);
 
-    /* 定时器：时钟 1s、IMU 500ms、天气 30s、播放状态 400ms（都在 LVGL 任务里回调） */
+    /* 定时器（都在 LVGL 任务里回调）：
+     *   时钟 1s、IMU 500ms、电池 30s、播放状态 400ms；
+     *   天气 30 分钟（数据由后台按需刷新，UI 读快照，内容变化才刷新）。 */
     lv_timer_create(clock_timer_cb, 1000, NULL);
     lv_timer_create(imu_timer_cb, 500, NULL);
-    lv_timer_create(weather_timer_cb, 30000, NULL);
+    lv_timer_create(weather_timer_cb, 30 * 60 * 1000, NULL);
+    lv_timer_create(battery_timer_cb, 30000, NULL);
     lv_timer_create(audio_poll_cb, 400, NULL);
-    /* 立即刷一次，避免开屏前 1s 显示占位符 */
+    /* 立即刷一次，避免开屏前显示占位符 */
     clock_timer_cb(NULL);
     imu_timer_cb(NULL);
     weather_timer_cb(NULL);
+    battery_timer_cb(NULL);
 
     s_built = true;
     lvgl_port_unlock();

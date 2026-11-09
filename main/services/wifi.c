@@ -37,6 +37,7 @@
 
 #include "wifi.h"         /* 本模块对外接口 */
 #include "time_sync.h"    /* 联网后自动对时（SNTP -> RTC） */
+#include "weather.h"      /* 联网成功后触发一次天气刷新 */
 
 /* 日志打印时的标签，日志会显示为 "wifi: ..." */
 static const char *TAG = "wifi";
@@ -234,6 +235,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
 
         /* 拿到 IP 说明 UDP 出网可用：启动 SNTP 对时（对时成功写回 RTC） */
         time_sync_start();
+
+        /* 联网成功：立即触发一次天气刷新（天气任务在无网/无地点时不刷新） */
+        weather_trigger_refresh();
     }
 }
 
