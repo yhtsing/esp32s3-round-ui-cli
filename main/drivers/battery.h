@@ -28,7 +28,7 @@
  * External resistor divider ratio: battery_voltage = adc_voltage * ratio.
  * e.g. if the ADC pin sees battery/2 (two equal resistors), set this to 2.0.
  */
-#define BAT_ADC_DIVIDER_RATIO   0.003f
+#define BAT_ADC_DIVIDER_RATIO   3.0f
 
 
 /**
