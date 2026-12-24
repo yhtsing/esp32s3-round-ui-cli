@@ -11,39 +11,84 @@
 
 #include "esp_log.h"
 #include "driver/i2c_master.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "i2c_bus.h"
 
 static const char *TAG = "i2c_bus";
 
 static i2c_master_bus_handle_t s_bus;   /* 全局唯一的总线句柄 */
+static portMUX_TYPE s_init_spinlock = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_bus_mutex;
+
+static SemaphoreHandle_t get_bus_mutex(void)
+{
+    if (s_bus_mutex != NULL) {
+        return s_bus_mutex;
+    }
+    SemaphoreHandle_t m = xSemaphoreCreateMutex();
+    if (m == NULL) {
+        return NULL;
+    }
+    portENTER_CRITICAL(&s_init_spinlock);
+    if (s_bus_mutex == NULL) {
+        s_bus_mutex = m;
+        m = NULL;
+    }
+    portEXIT_CRITICAL(&s_init_spinlock);
+    if (m != NULL) {
+        vSemaphoreDelete(m);
+    }
+    return s_bus_mutex;
+}
+
+esp_err_t i2c_bus_init(void)
+{
+    if (s_bus != NULL) {
+        return ESP_OK;
+    }
+    SemaphoreHandle_t mtx = get_bus_mutex();
+    if (mtx != NULL) {
+        xSemaphoreTake(mtx, portMAX_DELAY);
+    }
+
+    esp_err_t err = ESP_OK;
+    if (s_bus == NULL) {
+        i2c_master_bus_config_t cfg = {
+            .i2c_port = I2C_BUS_PORT,
+            .sda_io_num = I2C_BUS_SDA_GPIO,
+            .scl_io_num = I2C_BUS_SCL_GPIO,
+            .clk_source = I2C_CLK_SRC_DEFAULT,
+            .glitch_ignore_cnt = 7,
+            .flags.enable_internal_pullup = true,
+        };
+        i2c_master_bus_handle_t bus = NULL;
+        err = i2c_new_master_bus(&cfg, &bus);
+        if (err == ESP_OK) {
+            s_bus = bus;
+            ESP_LOGI(TAG, "I2C bus ready: port=%d SDA=%d SCL=%d",
+                     I2C_BUS_PORT, I2C_BUS_SDA_GPIO, I2C_BUS_SCL_GPIO);
+        } else {
+            ESP_LOGE(TAG, "i2c bus init failed: %s", esp_err_to_name(err));
+        }
+    }
+
+    if (mtx != NULL) {
+        xSemaphoreGive(mtx);
+    }
+    return err;
+}
 
 /*
- * 获取共享 I2C 总线；未创建则创建（懒初始化）。
+ * 获取共享 I2C 总线；未创建则创建（线程安全的懒初始化）。
  * 返回 NULL 表示初始化失败。
  */
 i2c_master_bus_handle_t i2c_bus_get(void)
 {
-    if (s_bus != NULL) {
-        return s_bus;
+    if (s_bus == NULL) {
+        i2c_bus_init();
     }
-
-    i2c_master_bus_config_t cfg = {
-        .i2c_port = I2C_BUS_PORT,
-        .sda_io_num = I2C_BUS_SDA_GPIO,
-        .scl_io_num = I2C_BUS_SCL_GPIO,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,
-    };
-    esp_err_t err = i2c_new_master_bus(&cfg, &s_bus);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "i2c bus init failed: %s", esp_err_to_name(err));
-        s_bus = NULL;
-        return NULL;
-    }
-    ESP_LOGI(TAG, "I2C bus ready: port=%d SDA=%d SCL=%d",
-             I2C_BUS_PORT, I2C_BUS_SDA_GPIO, I2C_BUS_SCL_GPIO);
     return s_bus;
 }
 

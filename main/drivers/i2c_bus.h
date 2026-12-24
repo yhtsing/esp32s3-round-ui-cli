@@ -13,6 +13,14 @@
 #define I2C_BUS_TIMEOUT_MS    1000
 
 /**
+ * @brief Explicitly initialize the shared I2C master bus (idempotent).
+ *
+ * Call once from app_main() before creating tasks that use I2C so no task
+ * races to acquire the bus on startup.
+ */
+esp_err_t i2c_bus_init(void);
+
+/**
  * @brief Get the shared I2C master bus, creating it on first use.
  *
  * All I2C devices (CLI commands, the RTC driver, ...) must share this single

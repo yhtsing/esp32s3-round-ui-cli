@@ -21,6 +21,7 @@
 #include "esp_log.h"
 
 #include "app_tasks.h"
+#include "i2c_bus.h"
 
 static const char *TAG = "app";   /* 日志标签，串口打印前缀显示为 "app" */
 
@@ -75,6 +76,11 @@ static const app_task_desc_t g_tasks[] = {
  */
 void app_main(void)
 {
+    /* 在创建任何任务之前先初始化共享 I2C 总线，避免多任务并发初始化竞态 */
+    if (i2c_bus_init() != ESP_OK) {
+        ESP_LOGE(TAG, "failed to initialize shared I2C bus");
+    }
+
     for (size_t i = 0; i < sizeof(g_tasks) / sizeof(g_tasks[0]); i++) {
         const app_task_desc_t *t = &g_tasks[i];
         BaseType_t ok = xTaskCreate(t->entry, t->name, t->stack_size,
