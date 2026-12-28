@@ -538,11 +538,20 @@ static void clock_timer_cb(lv_timer_t *timer)
 
     uint8_t wd = (tm.weekday <= 6) ? tm.weekday : 0;
     /* 只显示时:分（硬币面上的 48px 大字），秒不显示；
-     * 分钟没变化就跳过 set_text，避免每秒一次无谓重绘 */
+     * 时/分及日期都没变化就跳过 set_text，避免每秒一次无谓重绘
+     * （同时比对年月日/星期，确保通过 BLE 或 rtc set 只改日期时也能立刻刷新） */
+    static uint16_t last_y = 0xFFFF;
+    static uint8_t last_mo = 0xFF, last_d = 0xFF, last_wd = 0xFF;
     static uint8_t last_h = 0xFF, last_m = 0xFF;
-    if (tm.hour != last_h || tm.minute != last_m) {
+    if (tm.hour != last_h || tm.minute != last_m ||
+        tm.year != last_y || tm.month != last_mo ||
+        tm.day != last_d || wd != last_wd) {
         last_h = tm.hour;
         last_m = tm.minute;
+        last_y = tm.year;
+        last_mo = tm.month;
+        last_d = tm.day;
+        last_wd = wd;
         lv_label_set_text_fmt(s_time_label, "%02u:%02u",
                               tm.hour, tm.minute);
         lv_label_set_text_fmt(s_date_label, "%04u-%02u-%02u  %s",

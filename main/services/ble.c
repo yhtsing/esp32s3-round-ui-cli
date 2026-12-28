@@ -4,7 +4,9 @@
  * 这个文件实现了：
  *   1. BLE 协议栈(NimBLE)的启动/停止
  *   2. 对外广播，让手机能搜索到本设备
- *   3. 提供两个 GATT 服务供手机连接后读写：
+ *   3. 提供三个 GATT 服务供手机连接后读写：
+ *        - 当前时间服务(标准 UUID 0x1805 / 0x2A2B)：读取或设置板载 PCF85063 RTC 时间
+ *          （写支持标准 7~10 字节 CTS 二进制格式，也支持 UTF-8 文本 "YYYY-MM-DD HH:MM:SS"）
  *        - 心率服务(标准 UUID 0x180D)：手机读取心率，也可开启通知
  *        - 自定义服务(128-bit UUID)：一个"读"特征 + 一个"写"特征
  *
@@ -21,6 +23,7 @@
  * ============================================================================
  */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -42,6 +45,7 @@
 #include "services/gatt/ble_svc_gatt.h"   /* GATT 服务基础 */
 
 #include "ble.h"          /* 本模块对外接口 */
+#include "pcf85063.h"     /* 板载 RTC 驱动（供 BLE 读写当前时间） */
 
 /* 日志标签，日志会显示成 "ble: ..." */
 static const char *TAG = "ble";
@@ -52,6 +56,12 @@ static const char *TAG = "ble";
 static bool s_running;          /* BLE 协议栈是否正在运行 */
 static bool s_nvs_ready;        /* NVS 是否已初始化 */
 static uint8_t s_own_addr_type; /* 本机 BLE 地址类型（public / random），同步后才有值 */
+
+/* ---- 当前时间服务（标准 Current Time Service） ---- */
+/* 服务 UUID 0x1805 = Current Time Service；特征 UUID 0x2A2B = Current Time */
+static const ble_uuid16_t cts_svc_uuid = BLE_UUID16_INIT(0x1805);
+static const ble_uuid16_t cts_chr_uuid = BLE_UUID16_INIT(0x2A2B);
+static uint16_t cts_chr_val_handle;
 
 /* ---- 心率服务（标准服务） ---- */
 /* 服务 UUID 0x180D = 标准"心率服务"；特征 UUID 0x2A37 = 标准"心率测量" */
@@ -90,6 +100,190 @@ static void start_advertising(void);
 static int gap_event_handler(struct ble_gap_event *event, void *arg);
 
 /* ===========================================================================
+ * RTC 时间校验与解析辅助（供 Current Time Service 使用）
+ * =========================================================================== */
+
+static bool is_leap_year(uint16_t y)
+{
+    return ((y % 4 == 0) && (y % 100 != 0)) || (y % 400 == 0);
+}
+
+static uint8_t days_in_month(uint16_t y, uint8_t m)
+{
+    static const uint8_t days[12] = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+    };
+    if (m < 1 || m > 12) {
+        return 0;
+    }
+    if (m == 2 && is_leap_year(y)) {
+        return 29;
+    }
+    return days[m - 1];
+}
+
+/* Sakamoto 算法：根据公历年月日计算星期（0=周日 .. 6=周六，与 PCF85063 一致） */
+static uint8_t calc_weekday(uint16_t y, uint8_t m, uint8_t d)
+{
+    static const uint8_t t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    if (m < 3) {
+        y--;
+    }
+    return (uint8_t)((y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7);
+}
+
+static bool validate_rtc_time(const pcf85063_time_t *t)
+{
+    if (t->year < PCF85063_YEAR_BASE || t->year > PCF85063_YEAR_BASE + 99) {
+        return false;
+    }
+    if (t->month < 1 || t->month > 12) {
+        return false;
+    }
+    if (t->day < 1 || t->day > days_in_month(t->year, t->month)) {
+        return false;
+    }
+    if (t->hour > 23 || t->minute > 59 || t->second > 59 || t->weekday > 6) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * 解析手机写入的时间数据，同时兼容两种格式：
+ *   1) 标准 Bluetooth CTS 二进制（7~10 字节）：
+ *        [year_lo, year_hi, month, day, hour, min, sec, (weekday), (frac256), (reason)]
+ *      其中 CTS 的 weekday 为 1=周一..7=周日（0=未知，自动按日期推算）。
+ *   2) 人类可读 UTF-8 字符串（方便用 nRF Connect / LightBlue 直接发文本）：
+ *        "YYYY-MM-DD HH:MM:SS" / "YYYY-MM-DDTHH:MM:SS" / "YYYY/MM/DD HH:MM:SS"
+ *        可选末尾附加星期（0=周日..6=周六），或 14 位紧凑数字 "YYYYMMDDHHMMSS"。
+ */
+static bool parse_ble_rtc_payload(const uint8_t *buf, uint16_t len,
+                                  pcf85063_time_t *out)
+{
+    if (buf == NULL || out == NULL || len == 0) {
+        return false;
+    }
+
+    /* 1) 优先按标准 CTS 二进制格式识别（year 小端落在 2000..2099，高字节 0x07/0x08 不会与 ASCII 冲突） */
+    if (len >= 7 && len <= 10) {
+        uint16_t year = (uint16_t)((uint16_t)buf[0] | ((uint16_t)buf[1] << 8));
+        if (year >= PCF85063_YEAR_BASE && year <= PCF85063_YEAR_BASE + 99) {
+            pcf85063_time_t t = {
+                .year   = year,
+                .month  = buf[2],
+                .day    = buf[3],
+                .hour   = buf[4],
+                .minute = buf[5],
+                .second = buf[6],
+                .weekday = 0,
+            };
+            if (len >= 8 && buf[7] >= 1 && buf[7] <= 7) {
+                /* Bluetooth CTS: 1=Mon..6=Sat, 7=Sun -> PCF85063: 0=Sun, 1=Mon..6=Sat */
+                t.weekday = (buf[7] == 7) ? 0 : buf[7];
+            } else if (t.month >= 1 && t.month <= 12 &&
+                       t.day >= 1 && t.day <= days_in_month(t.year, t.month)) {
+                t.weekday = calc_weekday(t.year, t.month, t.day);
+            }
+            if (validate_rtc_time(&t)) {
+                *out = t;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /* 2) 按 UTF-8 字符串解析 */
+    if (len > 31) {
+        return false;
+    }
+    char str[32];
+    memcpy(str, buf, len);
+    str[len] = '\0';
+
+    /* 去掉首尾空白、换行和尾部 NUL */
+    size_t slen = strlen(str);
+    while (slen > 0 && (str[slen - 1] == '\r' || str[slen - 1] == '\n' ||
+                        str[slen - 1] == ' '  || str[slen - 1] == '\t')) {
+        str[--slen] = '\0';
+    }
+    char *p = str;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0') {
+        return false;
+    }
+
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, sec = 0, wd = -1;
+    bool parsed = false;
+
+    /* 14 位紧凑格式: YYYYMMDDHHMMSS */
+    if (strlen(p) == 14) {
+        bool all_digits = true;
+        for (size_t i = 0; i < 14; i++) {
+            if (!isdigit((unsigned char)p[i])) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits &&
+            sscanf(p, "%4d%2d%2d%2d%2d%2d", &y, &mo, &d, &h, &mi, &sec) == 6) {
+            parsed = true;
+        }
+    }
+
+    if (!parsed) {
+        /* 将 '/' 归一化为 '-'，将 'T'/'t' 归一化为空格，便于统一 sscanf */
+        for (char *q = p; *q != '\0'; q++) {
+            if (*q == '/') {
+                *q = '-';
+            } else if (*q == 'T' || *q == 't') {
+                *q = ' ';
+            }
+        }
+        char extra = '\0';
+        int n = sscanf(p, "%d-%d-%d %d:%d:%d %d %c",
+                       &y, &mo, &d, &h, &mi, &sec, &wd, &extra);
+        if (n == 7) {
+            parsed = true;
+        } else if (sscanf(p, "%d-%d-%d %d:%d:%d %c",
+                          &y, &mo, &d, &h, &mi, &sec, &extra) == 6) {
+            wd = -1;
+            parsed = true;
+        } else if (sscanf(p, "%d-%d-%d %d:%d %c",
+                          &y, &mo, &d, &h, &mi, &extra) == 5) {
+            sec = 0;
+            wd = -1;
+            parsed = true;
+        }
+    }
+
+    if (!parsed || y < PCF85063_YEAR_BASE || y > PCF85063_YEAR_BASE + 99 ||
+        mo < 1 || mo > 12 || d < 1 || d > days_in_month((uint16_t)y, (uint8_t)mo) ||
+        h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59) {
+        return false;
+    }
+
+    pcf85063_time_t t = {
+        .year    = (uint16_t)y,
+        .month   = (uint8_t)mo,
+        .day     = (uint8_t)d,
+        .hour    = (uint8_t)h,
+        .minute  = (uint8_t)mi,
+        .second  = (uint8_t)sec,
+        .weekday = (wd >= 0 && wd <= 6)
+                       ? (uint8_t)wd
+                       : calc_weekday((uint16_t)y, (uint8_t)mo, (uint8_t)d),
+    };
+    if (!validate_rtc_time(&t)) {
+        return false;
+    }
+    *out = t;
+    return true;
+}
+
+/* ===========================================================================
  * 第一部分：GATT 特征访问回调
  * ---------------------------------------------------------------------------
  * 手机"读"或"写"某个特征时，协议栈会自动调用对应特征的 access_cb。
@@ -98,6 +292,76 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg);
  *   - ctxt->om ：数据缓冲区（读时往里塞数据，写时从里取数据）
  * 返回值：0 表示成功，非 0 是 ATT 错误码。
  * =========================================================================== */
+
+/* 当前时间特征（0x2A2B）的访问回调：读返回标准 10 字节 CTS，写设置 PCF85063 RTC */
+static int cts_chr_access(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        pcf85063_time_t now = { 0 };
+        if (pcf85063_get_time(&now) != ESP_OK) {
+            ESP_LOGW(TAG, "CTS read: failed to read RTC");
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+        /* Bluetooth SIG Current Time (0x2A2B) 10 字节格式：
+         *   [0..1] Year (uint16 LE), [2] Month, [3] Day,
+         *   [4] Hour, [5] Minute, [6] Second,
+         *   [7] Day of Week (1=Mon..7=Sun), [8] Fractions256, [9] Adjust Reason */
+        uint8_t cts_wd = (now.weekday == 0) ? 7 : now.weekday;
+        if (cts_wd > 7) {
+            cts_wd = 0;
+        }
+        uint8_t buf[10] = {
+            (uint8_t)(now.year & 0xFF),
+            (uint8_t)((now.year >> 8) & 0xFF),
+            now.month,
+            now.day,
+            now.hour,
+            now.minute,
+            now.second,
+            cts_wd,
+            0,
+            0,
+        };
+        int rc = os_mbuf_append(ctxt->om, buf, sizeof(buf));
+        return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+        if (len == 0 || len > 31) {
+            ESP_LOGW(TAG, "CTS write: invalid length %u", (unsigned)len);
+            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        }
+        uint8_t buf[32] = { 0 };
+        if (os_mbuf_copydata(ctxt->om, 0, len, buf) != 0) {
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+
+        pcf85063_time_t t = { 0 };
+        if (!parse_ble_rtc_payload(buf, len, &t)) {
+            ESP_LOGW(TAG, "CTS write: invalid time payload (len=%u)", (unsigned)len);
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+
+        esp_err_t err = pcf85063_set_time(&t);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "CTS write: pcf85063_set_time failed: %s",
+                     esp_err_to_name(err));
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+
+        ESP_LOGI(TAG, "RTC updated via BLE: %04u-%02u-%02u %02u:%02u:%02u (wd=%u)",
+                 t.year, t.month, t.day, t.hour, t.minute, t.second, t.weekday);
+        return 0;
+    }
+
+    return BLE_ATT_ERR_UNLIKELY;
+}
 
 /* 心率特征的访问回调：只处理"读" */
 static int hr_chr_access(uint16_t conn_handle, uint16_t attr_handle,
@@ -177,6 +441,21 @@ static int custom_wr_access(uint16_t conn_handle, uint16_t attr_handle,
  * =========================================================================== */
 static const struct ble_gatt_svc_def gatt_svcs[] = {
     {
+        /* ---- 当前时间服务（Current Time Service，用于读取/设置 RTC） ---- */
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &cts_svc_uuid.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = &cts_chr_uuid.u,
+                .access_cb = cts_chr_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE |
+                         BLE_GATT_CHR_F_WRITE_NO_RSP,
+                .val_handle = &cts_chr_val_handle,
+            },
+            { 0 },
+        },
+    },
+    {
         /* ---- 心率服务 ---- */
         .type = BLE_GATT_SVC_TYPE_PRIMARY,   /* 主服务：手机做服务发现时可以看到 */
         .uuid = &hr_svc_uuid.u,              /* 服务 UUID（取通用头 .u） */
@@ -231,6 +510,16 @@ static void start_advertising(void)
     fields.name = (uint8_t *)name;      /* 广播里携带设备名 */
     fields.name_len = strlen(name);
     fields.name_is_complete = 1;        /* 是完整名称（非截断） */
+
+    /* 广播 16-bit 标准服务 UUID（Current Time 0x1805 + Heart Rate 0x180D），
+     * 方便手机 App 扫描识别；总广播包 23 字节（上限 31 字节）。 */
+    static const ble_uuid16_t adv_uuids16[] = {
+        BLE_UUID16_INIT(0x1805),
+        BLE_UUID16_INIT(0x180D),
+    };
+    fields.uuids16 = (ble_uuid16_t *)adv_uuids16;
+    fields.num_uuids16 = sizeof(adv_uuids16) / sizeof(adv_uuids16[0]);
+    fields.uuids16_is_complete = 1;
 
     /* 把这些字段编码进广播包。注意广播包容量很小(约31字节) */
     int rc = ble_gap_adv_set_fields(&fields);

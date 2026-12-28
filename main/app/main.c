@@ -19,6 +19,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "nvs_flash.h"
 
 #include "app_tasks.h"
 #include "i2c_bus.h"
@@ -57,6 +58,9 @@ static const app_task_desc_t g_tasks[] = {
     /* SD 卡：热插拔检测 + 自动挂载/卸载 */
     { .entry = sd_task, .name = "sd", .stack_size = SD_TASK_STACK_SIZE,
       .priority = SD_TASK_PRIORITY, .arg = NULL },
+    /* BLE：开机启动蓝牙广播与 GATT 服务（含手机设置 RTC 时间） */
+    { .entry = ble_task, .name = "ble", .stack_size = BLE_TASK_STACK_SIZE,
+      .priority = BLE_TASK_PRIORITY, .arg = NULL },
     /* UI：初始化 LCD + LVGL 并显示应用主界面（时间+IMU / 音乐 / 图库） */
     { .entry = lvgl_start_task, .name = "ui", .stack_size = LVGL_TASK_STACK_SIZE,
       .priority = LVGL_TASK_PRIORITY, .arg = NULL },
@@ -76,6 +80,17 @@ static const app_task_desc_t g_tasks[] = {
  */
 void app_main(void)
 {
+    /* 在创建任何任务之前先初始化 NVS（WiFi / BLE 均依赖 NVS，避免并发初始化竞态） */
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES ||
+        nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_err = nvs_flash_init();
+    }
+    if (nvs_err != ESP_OK) {
+        ESP_LOGE(TAG, "failed to initialize NVS: %s", esp_err_to_name(nvs_err));
+    }
+
     /* 在创建任何任务之前先初始化共享 I2C 总线，避免多任务并发初始化竞态 */
     if (i2c_bus_init() != ESP_OK) {
         ESP_LOGE(TAG, "failed to initialize shared I2C bus");

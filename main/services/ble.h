@@ -9,13 +9,16 @@
  *
  * Provides:
  *   - Device advertising (connectable, name "ESP32-S3-CLI")
- *   - Heart Rate service (0x180D / characteristic 0x2A37), read + indicate
+ *   - Current Time Service (0x1805 / characteristic 0x2A2B), read + write:
+ *       reads/sets the onboard PCF85063 RTC (supports standard 7..10-byte
+ *       Bluetooth CTS binary format and UTF-8 "YYYY-MM-DD HH:MM:SS" text)
+ *   - Heart Rate service (0x180D / characteristic 0x2A37), read + notify
  *   - Custom service (128-bit UUID) with:
  *       * a read characteristic returning custom data
  *       * a write characteristic to accept commands/data from the phone
  *
- * Enable/disable at runtime via the "ble on" / "ble off" CLI commands;
- * "ble status" reports the current state.
+ * Started automatically at boot; can also be controlled at runtime via the
+ * "ble on" / "ble off" CLI commands ("ble status" reports the current state).
  */
 
 /** Advertised device name. */

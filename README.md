@@ -10,6 +10,7 @@
   - **Music**：扫描 `/sdcard` 根目录下的 `.mp3` / `.wav` 并异步播放（PCM5101A DAC）
   - **Photos**：扫描 `/sdcard` 根目录下的图片并全屏圆形预览（超尺寸自动等比缩小）
 - **IMU 四向自动屏幕旋转**（0° / 90° / 180° / 270°）：基于 QMI8658 重力方向（阈值 + 迟滞 + 400 ms 防抖），使用 LVGL 软件旋转同步旋转显示画面与触摸坐标，并内置 4 像素对齐与内部 DMA 中转缓冲处理
+- **BLE 手机对时（Current Time Service）**：开机自动开启 BLE 广播（设备名 `ESP32-S3-CLI`），提供标准 `0x1805` / `0x2A2B` 特征供手机读取与设置板载 PCF85063 RTC 时间
 - **交互式 CLI**：通过原生 USB-Serial-JTAG 提供丰富调试命令，覆盖系统、I2C、IO 扩展、RTC、IMU、LCD/触摸、SD 卡、麦克风、扬声器、WiFi、BLE、天气、UI
 - **电池电源管理**：支持电池启动电源锁存（`BAT_CONTROL`）、长按电源键 6 秒关机、ADC 电压采样（含 eFuse 校准与分压比换算）
 - **分层软件架构**：`framework`（CLI 框架）→ `drivers`（外设驱动）→ `services`（GUI/网络/USB 服务）→ `app`（任务入口与命令实现）
@@ -102,6 +103,22 @@ idf.py -p COM15 flash monitor   # 请将 COM15 替换为实际串口号
   - `ay >= 0.65` → `270°`（左竖放）
   - `ax <= -0.65` → `180°`（倒置）
   - `ay <= -0.65` → `90°`（右倒置）
+
+---
+
+## BLE 手机设置 RTC 时间
+
+开机后设备默认启动 BLE 广播（设备名 `ESP32-S3-CLI`，也可用串口命令 `ble off` / `ble on` 控制），并暴露标准 **Current Time Service**：
+
+- **Service UUID**：`0x1805`（Current Time Service）
+- **Characteristic UUID**：`0x2A2B`（Current Time，属性：`Read | Write | Write Without Response`）
+- **读取（Read）**：返回标准 10 字节 Bluetooth CTS 时间（nRF Connect / LightBlue 可自动解析显示）。
+- **写入（Write）**：同时支持两种格式，写入后立即更新板载 PCF85063，屏幕时钟在 1 秒内刷新：
+  1. **UTF-8 文本格式**（在 nRF Connect / LightBlue 中选 `UTF-8` 直接输入最方便）：
+     - `2026-12-28 17:30:00`（也支持 `2026-12-28T17:30:00`、`2026/12/28 17:30:00`、`20261228173000`，星期会自动推算，也可在末尾追加 `0`~`6` 手动指定）
+  2. **标准 Bluetooth CTS 二进制格式**（7~10 字节）：
+     - `[Year_L, Year_H, Month, Day, Hour, Minute, Second, (DayOfWeek 1=Mon..7=Sun), (Fractions256), (AdjustReason)]`
+     - 例如 `2026-12-28 17:30:00`（周一）：`EA 07 0C 1C 11 1E 00 01 00 00`
 
 ---
 

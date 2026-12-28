@@ -20,9 +20,25 @@
 #include <string.h>
 
 #include "esp_err.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "commands.h"
 #include "ble.h"
+#include "pcf85063.h"
+
+static const char *TAG = "ble";
+
+/* 开机任务：启动 BLE 广播与 GATT 服务（含 0x1805/0x2A2B RTC 对时），然后退出。 */
+void ble_task(void *arg)
+{
+    (void)arg;
+    if (ble_start() != ESP_OK) {
+        ESP_LOGE(TAG, "startup BLE init failed");
+    }
+    vTaskDelete(NULL);
+}
 
 /* ble <on|off|status|addr|hr|set|get> */
 static int cmd_ble(int argc, char **argv)
@@ -73,6 +89,13 @@ static int cmd_ble(int argc, char **argv)
 
     if (strcmp(sub, "status") == 0) {
         printf("ble: %s\r\n", ble_is_running() ? "running" : "stopped");
+        printf("  CTS (RTC sync) = svc 0x1805 / chr 0x2A2B (read+write)\r\n");
+        pcf85063_time_t now;
+        if (pcf85063_get_time(&now) == ESP_OK) {
+            printf("  RTC now        = %04u-%02u-%02u %02u:%02u:%02u (wd=%u)\r\n",
+                   now.year, now.month, now.day,
+                   now.hour, now.minute, now.second, now.weekday);
+        }
         printf("  heart rate = %u bpm\r\n", ble_get_heart_rate());
         printf("  custom read = %lu\r\n", (unsigned long)ble_get_custom_value());
         printf("  custom write(last) = %lu\r\n", (unsigned long)ble_get_custom_write());
