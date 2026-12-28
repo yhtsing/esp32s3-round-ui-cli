@@ -11,6 +11,7 @@
   - **Photos**：扫描 `/sdcard` 根目录下的图片并全屏圆形预览（超尺寸自动等比缩小）
 - **IMU 四向自动屏幕旋转**（0° / 90° / 180° / 270°）：基于 QMI8658 重力方向（阈值 + 迟滞 + 400 ms 防抖），使用 LVGL 软件旋转同步旋转显示画面与触摸坐标，并内置 4 像素对齐与内部 DMA 中转缓冲处理
 - **BLE 手机对时（Current Time Service）**：开机自动开启 BLE 广播（设备名 `ESP32-S3-CLI`），提供标准 `0x1805` / `0x2A2B` 特征供手机读取与设置板载 PCF85063 RTC 时间
+- **BLE WiFi 配网**：手机连上 BLE 后通过 `7f8a0000-...` 配网服务写入 SSID 和密码，板子保存到 NVS 并自动连接路由器（与 `wifi sta` 等效），状态特征可读/可通知
 - **交互式 CLI**：通过原生 USB-Serial-JTAG 提供丰富调试命令，覆盖系统、I2C、IO 扩展、RTC、IMU、LCD/触摸、SD 卡、麦克风、扬声器、WiFi、BLE、天气、UI
 - **电池电源管理**：支持电池启动电源锁存（`BAT_CONTROL`）、长按电源键 6 秒关机、ADC 电压采样（含 eFuse 校准与分压比换算）
 - **分层软件架构**：`framework`（CLI 框架）→ `drivers`（外设驱动）→ `services`（GUI/网络/USB 服务）→ `app`（任务入口与命令实现）
@@ -119,6 +120,38 @@ idf.py -p COM15 flash monitor   # 请将 COM15 替换为实际串口号
   2. **标准 Bluetooth CTS 二进制格式**（7~10 字节）：
      - `[Year_L, Year_H, Month, Day, Hour, Minute, Second, (DayOfWeek 1=Mon..7=Sun), (Fractions256), (AdjustReason)]`
      - 例如 `2026-12-28 17:30:00`（周一）：`EA 07 0C 1C 11 1E 00 01 00 00`
+
+---
+
+## BLE WiFi 配网（输入 SSID / 密码）
+
+设备 BLE 服务里新增一个 **WiFi Provisioning Service**（128-bit 自定义 UUID），用 nRF Connect / LightBlue 等通用 BLE 工具即可配网：
+
+- **Service UUID**：`7f8a0000-6b2c-4d3e-9f10-2a4b6c8d0e11`
+
+| 特征 | UUID | 属性 | 说明 |
+| :--- | :--- | :--- | :--- |
+| SSID | `7f8a0001-6b2c-4d3e-9f10-2a4b6c8d0e11` | Read / Write | UTF-8 文本，1~32 字节；读取时若尚未写入则返回 NVS 中已保存的 SSID |
+| Password | `7f8a0002-6b2c-4d3e-9f10-2a4b6c8d0e11` | Write | UTF-8 文本，0~64 字节（开放网络留空）；**只写不可读**，日志不打印密码内容 |
+| Control | `7f8a0003-6b2c-4d3e-9f10-2a4b6c8d0e11` | Read / Write | 读=命令帮助；写=`connect`（或 `1`）\| `disconnect`（或 `0`）\| `clear` \| `status` |
+| Status | `7f8a0004-6b2c-4d3e-9f10-2a4b6c8d0e11` | Read / Notify | UTF-8 状态文本，订阅通知后状态变化会自动推送 |
+
+**操作步骤**：
+
+1. 手机连上 BLE 设备 `ESP32-S3-CLI`，找到 Service `7f8a0000-...`。
+2. 在 **SSID** 特征写入 WiFi 名称（选 UTF-8 文本格式）。
+3. 在 **Password** 特征写入 WiFi 密码（选 UTF-8 文本格式）。
+   - SSID 和密码**都写完后会自动开始连接**（先写哪个都行），并保存到 NVS，下次开机自动连接。
+   - 开放网络：写 SSID 后向 **Control** 写 `connect`。
+4. 读 **Status**（或先点 Notify 订阅）查看进度/结果：
+   - `connected ssid=<名称> ip=<IP>`：连接成功（同时触发 SNTP 对时与天气刷新）
+   - `connecting ssid=<名称>`：正在连接
+   - `failed ssid=<名称> (wrong password or AP unreachable)`：密码错误或路由器不可达（已重试 5 次）
+   - `timeout ssid=<名称>`：等待 20 秒仍未连上
+   - `disconnected` / `credentials cleared` / `error: SSID not set` 等
+5. 其他 Control 命令：`disconnect` 断开当前连接；`clear` 清除 NVS 里保存的凭据；`status` 触发一次状态通知。
+
+> 说明：密码最长 64 字节，若手机默认 MTU 较小（如 23），客户端需使用长写（Long Write / Prepare Write，nRF Connect 会自动处理）或先协商更大 MTU。
 
 ---
 

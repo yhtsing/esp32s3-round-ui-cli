@@ -16,6 +16,15 @@
  *   - Custom service (128-bit UUID) with:
  *       * a read characteristic returning custom data
  *       * a write characteristic to accept commands/data from the phone
+ *   - WiFi provisioning service (128-bit UUID
+ *     7f8a0000-6b2c-4d3e-9f10-2a4b6c8d0e11): phone writes SSID and password;
+ *     the board saves them to NVS and connects to the AP (same path as
+ *     "wifi sta"), with a status characteristic for the result.
+ *       * SSID   (7f8a0001-...): read/write UTF-8, 1..32 bytes
+ *       * PWD    (7f8a0002-...): write-only UTF-8, 0..64 bytes ("" = open AP)
+ *       * CTRL   (7f8a0003-...): read=help, write=connect|disconnect|clear|status
+ *       * STATUS (7f8a0004-...): read/notify UTF-8 status text
+ *     Writing both SSID and password starts the connection automatically.
  *
  * Started automatically at boot; can also be controlled at runtime via the
  * "ble on" / "ble off" CLI commands ("ble status" reports the current state).

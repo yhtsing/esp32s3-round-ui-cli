@@ -35,6 +35,15 @@ esp_err_t wifi_init_and_connect(void);
  */
 esp_err_t wifi_connect(const char *ssid, const char *pwd, bool save);
 
+/**
+ * @brief Block until the current connection attempt succeeds (got IP), fails
+ *        (all retries exhausted), or timeout_ms elapses.
+ *
+ * Returns immediately with ESP_OK if already connected.
+ * @return ESP_OK connected, ESP_FAIL failed, ESP_ERR_TIMEOUT timed out.
+ */
+esp_err_t wifi_wait_connected(uint32_t timeout_ms);
+
 /** @brief Disconnect from the current AP (keeps WiFi initialized). */
 esp_err_t wifi_disconnect(void);
 

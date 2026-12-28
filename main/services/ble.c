@@ -46,6 +46,7 @@
 
 #include "ble.h"          /* 本模块对外接口 */
 #include "pcf85063.h"     /* 板载 RTC 驱动（供 BLE 读写当前时间） */
+#include "wifi.h"         /* WiFi STA 服务（供 BLE 配网：输入 SSID/密码并连接） */
 
 /* 日志标签，日志会显示成 "ble: ..." */
 static const char *TAG = "ble";
@@ -94,6 +95,43 @@ static uint16_t custom_rd_handle;    /* 自定义读特征句柄（协议栈回�
 static uint16_t custom_wr_handle;    /* 自定义写特征句柄（协议栈回写） */
 static uint32_t s_custom_value = 0;  /* 手机读取时返回的值，可用 ble set 修改 */
 static uint32_t s_custom_write = 0;  /* 手机最后写入的值，可用 ble get 查看 */
+
+/* ---- WiFi 配网服务（128-bit 自定义 UUID） ----
+ * 手机连上 BLE 后在该服务里写入 SSID 和密码，板子即保存到 NVS 并连接路由器。
+ * 标准写法（UUID 字符串）与下面 BLE_UUID128_INIT 的"小端逆序"字节对应：
+ *   服务:   7f8a0000-6b2c-4d3e-9f10-2a4b6c8d0e11
+ *   SSID:   7f8a0001-6b2c-4d3e-9f10-2a4b6c8d0e11  读/写，UTF-8 1..32 字节
+ *   PWD:    7f8a0002-6b2c-4d3e-9f10-2a4b6c8d0e11  只写，UTF-8 0..64 字节（开放网络可为空）
+ *   CTRL:   7f8a0003-6b2c-4d3e-9f10-2a4b6c8d0e11  读=命令帮助，写=connect|disconnect|clear|status
+ *   STATUS: 7f8a0004-6b2c-4d3e-9f10-2a4b6c8d0e11  读/通知，UTF-8 状态文本
+ * 用法：写 SSID + 写 PWD（两者都写完后自动开始连接），或再写 CTRL "connect" 手动连接。
+ */
+static const ble_uuid128_t prov_svc_uuid = BLE_UUID128_INIT(
+    0x11, 0x0e, 0x8d, 0x6c, 0x4b, 0x2a, 0x10, 0x9f,
+    0x3e, 0x4d, 0x2c, 0x6b, 0x00, 0x00, 0x8a, 0x7f);
+static const ble_uuid128_t prov_ssid_uuid = BLE_UUID128_INIT(
+    0x11, 0x0e, 0x8d, 0x6c, 0x4b, 0x2a, 0x10, 0x9f,
+    0x3e, 0x4d, 0x2c, 0x6b, 0x01, 0x00, 0x8a, 0x7f);
+static const ble_uuid128_t prov_pwd_uuid = BLE_UUID128_INIT(
+    0x11, 0x0e, 0x8d, 0x6c, 0x4b, 0x2a, 0x10, 0x9f,
+    0x3e, 0x4d, 0x2c, 0x6b, 0x02, 0x00, 0x8a, 0x7f);
+static const ble_uuid128_t prov_ctrl_uuid = BLE_UUID128_INIT(
+    0x11, 0x0e, 0x8d, 0x6c, 0x4b, 0x2a, 0x10, 0x9f,
+    0x3e, 0x4d, 0x2c, 0x6b, 0x03, 0x00, 0x8a, 0x7f);
+static const ble_uuid128_t prov_status_uuid = BLE_UUID128_INIT(
+    0x11, 0x0e, 0x8d, 0x6c, 0x4b, 0x2a, 0x10, 0x9f,
+    0x3e, 0x4d, 0x2c, 0x6b, 0x04, 0x00, 0x8a, 0x7f);
+
+static uint16_t prov_status_handle;          /* 状态特征的句柄（订阅通知时比对用） */
+static char s_prov_ssid[33];                 /* 手机写进来的 SSID（空串 = 还没写） */
+static char s_prov_pwd[65];                  /* 手机写进来的密码（不打印日志） */
+static bool s_prov_pwd_set;                  /* 是否已经收到过密码（允许空密码） */
+static volatile bool s_prov_busy;            /* 正在连接中（一次只允许一个配网请求） */
+static char s_prov_last[96] = "idle";        /* 未连上时的最近状态/错误说明 */
+static char s_prov_req_ssid[33];             /* 交给配网任务的 SSID 副本 */
+static char s_prov_req_pwd[65];              /* 交给配网任务的密码副本 */
+static uint16_t s_status_conn_handle = BLE_HS_CONN_HANDLE_NONE; /* 订阅状态的手机 */
+static bool s_status_subscribed;             /* 手机是否开启状态通知 */
 
 /* 提前声明（这两个函数在后面定义，这里先声明让编译器知道） */
 static void start_advertising(void);
@@ -434,6 +472,291 @@ static int custom_wr_access(uint16_t conn_handle, uint16_t attr_handle,
 }
 
 /* ===========================================================================
+ * 第一部分补充：WiFi 配网特征（写 SSID / 密码 -> 连接路由器并保存到 NVS）
+ * ---------------------------------------------------------------------------
+ * 配网流程：
+ *   1. 手机写 SSID 特征（UTF-8 字符串，1..32 字节）
+ *   2. 手机写 PWD 特征（UTF-8 字符串，0..64 字节；开放网络写空）
+ *   3. 两者都收到后自动开始连接（也可写 CTRL "connect" 手动触发）
+ *   4. 手机读 STATUS 特征（或订阅通知）查看结果：
+ *        "connecting ssid=..." / "connected ssid=... ip=..." /
+ *        "failed ..." / "timeout ..." / "disconnected"
+ * 连接动作放在独立的临时任务里执行，避免在 BLE 协议栈回调里阻塞。
+ * =========================================================================== */
+
+/* 生成当前配网状态文本（读 STATUS 特征和通知都用它） */
+static void prov_build_status(char *out, size_t out_len)
+{
+    if (wifi_is_connected()) {
+        /* 已连上：状态从 WiFi 服务实时读取，SSID/IP 都是最新值 */
+        snprintf(out, out_len, "connected ssid=%s ip=%s",
+                 wifi_get_ssid(), wifi_get_ip());
+    } else if (s_prov_busy) {
+        snprintf(out, out_len, "connecting ssid=%s", s_prov_req_ssid);
+    } else {
+        snprintf(out, out_len, "%s", s_prov_last);
+    }
+}
+
+/* 如果手机订阅了 STATUS 通知，就把最新状态推送过去 */
+static void prov_notify_status(void)
+{
+    if (!s_status_subscribed || s_status_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+    /* 注意：ble_gatts_notify 会调用 STATUS 特征的读回调取最新值再发送 */
+    ble_gatts_notify(s_status_conn_handle, prov_status_handle);
+}
+
+/*
+ * 配网连接任务（一次性任务，跑完自己删除）。
+ * 用副本 s_prov_req_ssid / s_prov_req_pwd，避免连接过程中手机再写特征导致数据被改。
+ */
+static void prov_connect_task(void *arg)
+{
+    (void)arg;
+
+    esp_err_t err = wifi_connect(s_prov_req_ssid, s_prov_req_pwd, true);
+    if (err != ESP_OK) {
+        snprintf(s_prov_last, sizeof(s_prov_last), "failed to start: %s",
+                 esp_err_to_name(err));
+        ESP_LOGE(TAG, "wifi prov: %s", s_prov_last);
+        s_prov_busy = false;
+        prov_notify_status();
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "wifi prov: connecting to \"%s\"", s_prov_req_ssid);
+    prov_notify_status();
+
+    /* 最多等 20 秒看连接结果（成功 / 重试用完失败 / 超时） */
+    esp_err_t res = wifi_wait_connected(20000);
+    if (res == ESP_OK) {
+        /* 连上后的状态由 prov_build_status() 实时拼出 "connected ssid=.. ip=.."；
+         * 这里把"未连接时的默认状态"设回 disconnected，方便以后掉线时显示 */
+        snprintf(s_prov_last, sizeof(s_prov_last), "disconnected");
+        ESP_LOGI(TAG, "wifi prov: connected, ip=%s", wifi_get_ip());
+    } else if (res == ESP_FAIL) {
+        snprintf(s_prov_last, sizeof(s_prov_last),
+                 "failed ssid=%s (wrong password or AP unreachable)",
+                 s_prov_req_ssid);
+        ESP_LOGW(TAG, "wifi prov: %s", s_prov_last);
+    } else {
+        snprintf(s_prov_last, sizeof(s_prov_last), "timeout ssid=%s",
+                 s_prov_req_ssid);
+        ESP_LOGW(TAG, "wifi prov: %s", s_prov_last);
+    }
+    s_prov_busy = false;
+    prov_notify_status();
+    vTaskDelete(NULL);
+}
+
+/* 发起一次连接（用当前收到的 SSID / 密码） */
+static void prov_start_connect(void)
+{
+    if (s_prov_busy) {
+        ESP_LOGW(TAG, "wifi prov: connect already in progress");
+        return;
+    }
+    if (s_prov_ssid[0] == '\0') {
+        snprintf(s_prov_last, sizeof(s_prov_last), "error: SSID not set");
+        ESP_LOGW(TAG, "wifi prov: %s", s_prov_last);
+        prov_notify_status();
+        return;
+    }
+    snprintf(s_prov_req_ssid, sizeof(s_prov_req_ssid), "%s", s_prov_ssid);
+    snprintf(s_prov_req_pwd, sizeof(s_prov_req_pwd), "%s", s_prov_pwd);
+    s_prov_busy = true;
+    ESP_LOGI(TAG, "wifi prov: request connect to \"%s\"", s_prov_req_ssid);
+    BaseType_t ok = xTaskCreate(prov_connect_task, "ble_prov", 4096, NULL, 2, NULL);
+    if (ok != pdPASS) {
+        s_prov_busy = false;
+        snprintf(s_prov_last, sizeof(s_prov_last), "error: out of memory");
+        ESP_LOGE(TAG, "wifi prov: %s", s_prov_last);
+    }
+    prov_notify_status();
+}
+
+/* SSID 特征（7f8a0001-...）：读=NVS/待配网 SSID，写=设置 SSID */
+static int prov_ssid_access(uint16_t conn_handle, uint16_t attr_handle,
+                            struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        /* 还没通过 BLE 写过时，返回 NVS 里已保存的 SSID，方便手机查看当前配置 */
+        char saved[33] = {0};
+        const char *ssid = s_prov_ssid;
+        if (ssid[0] == '\0') {
+            if (wifi_get_saved_ssid(saved, sizeof(saved))) {
+                ssid = saved;
+            }
+        }
+        int rc = os_mbuf_append(ctxt->om, ssid, (uint16_t)strlen(ssid));
+        return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+    uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+    if (len == 0 || len > sizeof(s_prov_ssid) - 1) {
+        ESP_LOGW(TAG, "wifi prov: invalid SSID length %u (need 1..32)",
+                 (unsigned)len);
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    char tmp[33] = {0};
+    if (os_mbuf_copydata(ctxt->om, 0, len, tmp) != 0) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    if (memchr(tmp, '\0', len) != NULL) {
+        ESP_LOGW(TAG, "wifi prov: SSID contains NUL byte");
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    memcpy(s_prov_ssid, tmp, len + 1);
+    ESP_LOGI(TAG, "wifi prov: SSID = \"%s\"", s_prov_ssid);
+
+    if (s_prov_pwd_set) {
+        prov_start_connect();   /* SSID 和密码都齐了 -> 自动开始连接 */
+    } else {
+        snprintf(s_prov_last, sizeof(s_prov_last), "SSID set, waiting for password");
+        prov_notify_status();
+    }
+    return 0;
+}
+
+/* 密码特征（7f8a0002-...）：只写（不可读，避免密码被读走） */
+static int prov_pwd_access(uint16_t conn_handle, uint16_t attr_handle,
+                           struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+    uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+    if (len > sizeof(s_prov_pwd) - 1) {
+        ESP_LOGW(TAG, "wifi prov: password too long (%u > 64)", (unsigned)len);
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    char tmp[65] = {0};
+    if (len > 0 && os_mbuf_copydata(ctxt->om, 0, len, tmp) != 0) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    if (memchr(tmp, '\0', len) != NULL) {
+        ESP_LOGW(TAG, "wifi prov: password contains NUL byte");
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    memcpy(s_prov_pwd, tmp, len + 1);
+    s_prov_pwd_set = true;
+    /* 注意：日志里只打印长度，绝不打印密码内容 */
+    ESP_LOGI(TAG, "wifi prov: password set (len=%u)", (unsigned)len);
+
+    if (s_prov_ssid[0] != '\0') {
+        prov_start_connect();   /* SSID 之前已写 -> 自动开始连接 */
+    } else {
+        snprintf(s_prov_last, sizeof(s_prov_last), "password set, waiting for SSID");
+        prov_notify_status();
+    }
+    return 0;
+}
+
+/* 控制特征（7f8a0003-...）：读=命令帮助，写=命令文本 */
+static int prov_ctrl_access(uint16_t conn_handle, uint16_t attr_handle,
+                            struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        static const char help[] = "connect|disconnect|clear|status";
+        int rc = os_mbuf_append(ctxt->om, help, sizeof(help) - 1);
+        return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+    uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+    char cmd[24] = {0};
+    if (len == 0 || len >= sizeof(cmd)) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    if (os_mbuf_copydata(ctxt->om, 0, len, cmd) != 0) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    /* 去掉结尾的换行/空白（nRF Connect 的文本框有时会带 \n） */
+    int n = (int)strlen(cmd);
+    while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' ||
+                     cmd[n - 1] == ' ' || cmd[n - 1] == '\t')) {
+        cmd[--n] = '\0';
+    }
+
+    if (strcmp(cmd, "connect") == 0 || strcmp(cmd, "1") == 0) {
+        prov_start_connect();
+
+    } else if (strcmp(cmd, "disconnect") == 0 || strcmp(cmd, "0") == 0) {
+        if (s_prov_busy) {
+            snprintf(s_prov_last, sizeof(s_prov_last), "busy: connecting");
+        } else {
+            wifi_disconnect();
+            snprintf(s_prov_last, sizeof(s_prov_last), "disconnected");
+        }
+        prov_notify_status();
+
+    } else if (strcmp(cmd, "clear") == 0) {
+        if (s_prov_busy) {
+            snprintf(s_prov_last, sizeof(s_prov_last), "busy: connecting");
+        } else {
+            esp_err_t err = wifi_clear_credentials();
+            s_prov_ssid[0] = '\0';
+            s_prov_pwd[0] = '\0';
+            s_prov_pwd_set = false;
+            snprintf(s_prov_last, sizeof(s_prov_last), "%s",
+                     err == ESP_OK ? "credentials cleared" : "clear failed");
+        }
+        prov_notify_status();
+
+    } else if (strcmp(cmd, "status") == 0) {
+        prov_notify_status();
+
+    } else {
+        snprintf(s_prov_last, sizeof(s_prov_last),
+                 "unknown cmd (use connect|disconnect|clear|status)");
+        ESP_LOGW(TAG, "wifi prov: %s", s_prov_last);
+        prov_notify_status();
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    return 0;
+}
+
+/* 状态特征（7f8a0004-...）：只读/通知，返回当前配网/连接状态文本 */
+static int prov_status_access(uint16_t conn_handle, uint16_t attr_handle,
+                              struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    char status[128];
+    prov_build_status(status, sizeof(status));
+    int rc = os_mbuf_append(ctxt->om, status, (uint16_t)strlen(status));
+    return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+/* ===========================================================================
  * 第二部分：GATT 服务表（仅描述"提供哪些服务/特征"，是声明式的蓝图）
  * ---------------------------------------------------------------------------
  * 数组每项描述一个服务；服务的 characteristics 数组每项描述一个特征；
@@ -485,6 +808,36 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
                 .access_cb = custom_wr_access,
                 .flags = BLE_GATT_CHR_F_WRITE,   /* 仅可写 */
                 .val_handle = &custom_wr_handle,
+            },
+            { 0 },
+        },
+    },
+    {
+        /* ---- WiFi 配网服务：手机写 SSID / 密码，板子连接路由器并保存 ---- */
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &prov_svc_uuid.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = &prov_ssid_uuid.u,       /* SSID（读/写） */
+                .access_cb = prov_ssid_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+            },
+            {
+                .uuid = &prov_pwd_uuid.u,        /* 密码（只写，不可读） */
+                .access_cb = prov_pwd_access,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+            },
+            {
+                .uuid = &prov_ctrl_uuid.u,       /* 控制命令（读=帮助，写=命令） */
+                .access_cb = prov_ctrl_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE |
+                         BLE_GATT_CHR_F_WRITE_NO_RSP,
+            },
+            {
+                .uuid = &prov_status_uuid.u,     /* 状态（读/通知） */
+                .access_cb = prov_status_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+                .val_handle = &prov_status_handle,
             },
             { 0 },
         },
@@ -572,6 +925,8 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "disconnected (reason=%d)", event->disconnect.reason);
         s_hr_conn_handle = BLE_HS_CONN_HANDLE_NONE;   /* 没有连接了 */
         s_hr_subscribed = false;                       /* 订阅也失效了 */
+        s_status_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        s_status_subscribed = false;
         start_advertising();
         return 0;
 
@@ -587,6 +942,12 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
             s_hr_subscribed = event->subscribe.cur_notify;     /* 是否开启通知 */
             ESP_LOGI(TAG, "heart-rate notify %s",
                      s_hr_subscribed ? "enabled" : "disabled");
+        } else if (event->subscribe.attr_handle == prov_status_handle) {
+            /* WiFi 配网状态特征的通知订阅 */
+            s_status_conn_handle = event->subscribe.conn_handle;
+            s_status_subscribed = event->subscribe.cur_notify;
+            ESP_LOGI(TAG, "wifi-prov status notify %s",
+                     s_status_subscribed ? "enabled" : "disabled");
         }
         return 0;
 
@@ -732,6 +1093,8 @@ esp_err_t ble_stop(void)
     /* 清空订阅状态（连接已经不存在了） */
     s_hr_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     s_hr_subscribed = false;
+    s_status_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_status_subscribed = false;
 
     /* 1. 停止 host 运行（让 nimble_port_run 返回） */
     int rc = nimble_port_stop();

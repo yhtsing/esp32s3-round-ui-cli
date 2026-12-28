@@ -385,6 +385,32 @@ esp_err_t wifi_connect(const char *ssid, const char *pwd, bool save)
     return ESP_OK;
 }
 
+/*
+ * 等待当前连接尝试的结果：连上（拿到 IP）/ 失败（重试用完）/ 超时。
+ * 供 BLE 配网等需要回报结果的调用方使用；不改变连接状态。
+ */
+esp_err_t wifi_wait_connected(uint32_t timeout_ms)
+{
+    if (!s_wifi_event_group) {
+        return ESP_ERR_INVALID_STATE;   /* WiFi 还没初始化，没有任何连接尝试 */
+    }
+    if (s_connected) {
+        return ESP_OK;                  /* 已经连着，不用等 */
+    }
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
+                                           WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+                                           pdFALSE,   /* 不清除标志位 */
+                                           pdFALSE,   /* 任一位置位即返回 */
+                                           pdMS_TO_TICKS(timeout_ms));
+    if (bits & WIFI_CONNECTED_BIT) {
+        return ESP_OK;
+    }
+    if (bits & WIFI_FAIL_BIT) {
+        return ESP_FAIL;
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
 /* 主动断开当前 WiFi 连接（不关闭 WiFi 驱动） */
 esp_err_t wifi_disconnect(void)
 {

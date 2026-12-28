@@ -90,6 +90,8 @@ static int cmd_ble(int argc, char **argv)
     if (strcmp(sub, "status") == 0) {
         printf("ble: %s\r\n", ble_is_running() ? "running" : "stopped");
         printf("  CTS (RTC sync) = svc 0x1805 / chr 0x2A2B (read+write)\r\n");
+        printf("  WiFi prov      = svc 7f8a0000-6b2c-4d3e-9f10-2a4b6c8d0e11\r\n");
+        printf("                   SSID 7f8a0001.. / PWD 7f8a0002.. / CTRL 7f8a0003.. / STATUS 7f8a0004..\r\n");
         pcf85063_time_t now;
         if (pcf85063_get_time(&now) == ESP_OK) {
             printf("  RTC now        = %04u-%02u-%02u %02u:%02u:%02u (wd=%u)\r\n",
