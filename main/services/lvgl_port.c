@@ -22,6 +22,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -45,6 +46,7 @@ static esp_timer_handle_t s_tick_timer;
 static TaskHandle_t s_lvgl_task;
 static bool s_ready;
 static SemaphoreHandle_t s_lvgl_mutex;
+static lv_color_t *s_rot_dma_buf;   /* 90°/270° 旋转时的内部 DMA 中转缓冲 */
 
 #define LVGL_BUF_LINES   40
 #define LVGL_TICK_MS     2
@@ -73,6 +75,19 @@ static void tick_cb(void *arg)
  * scrambled screen). Round the area like the vendor driver does. */
 static void rounder_cb(lv_disp_drv_t *drv, lv_area_t *area)
 {
+    if (drv->rotated == LV_DISP_ROT_90 || drv->rotated == LV_DISP_ROT_270) {
+        /* 90°/270° 软件旋转时，lv_refr.c 按 max_row = (LV_DISP_ROT_MAX_BUF/2)/area_w
+         * 切条刷新。这里强制整行宽(412，4 的倍数)且 y 对齐到 4，可保证 max_row=12，
+         * 从而旋转后每个竖条的 X 范围严格满足 SPD2010 的 4 像素对齐要求。 */
+        area->x1 = 0;
+        area->x2 = SPD2010_LCD_WIDTH - 1;
+        area->y1 = (area->y1 >> 2) << 2;
+        area->y2 = ((area->y2 >> 2) << 2) + 3;
+        if (area->y2 >= SPD2010_LCD_HEIGHT) {
+            area->y2 = SPD2010_LCD_HEIGHT - 1;
+        }
+        return;
+    }
     area->x1 = (area->x1 >> 2) << 2;
     area->x2 = ((area->x2 >> 2) << 2) + 3;
 }
@@ -111,9 +126,26 @@ static void flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *colo
      * it may still be in flight when this call returns. Do NOT render into
      * the buffer again before the transfer is actually done — reuse is
      * gated by lv_disp_flush_ready(), which is called from the DMA
-     * color-transfer-done callback (notify_lvgl_flush_ready) below. */
+     * color-transfer-done callback (notify_lvgl_flush_ready) below.
+     *
+     * 90°/270° 软件旋转时 LVGL 临时分配的 rot_buf（默认 10KB）大于
+     * CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL(4096)，会落在 PSRAM 中；
+     * SPI DMA 不能直接读取 PSRAM，因此这里拷进内部 DMA 中转缓冲。 */
+    const void *src = color_map;
+    if (!esp_ptr_dma_capable(color_map) && s_rot_dma_buf != NULL) {
+        size_t bytes = (size_t)(area->x2 - area->x1 + 1) *
+                       (size_t)(area->y2 - area->y1 + 1) * sizeof(lv_color_t);
+        if (bytes <= LV_DISP_ROT_MAX_BUF) {
+            memcpy(s_rot_dma_buf, color_map, bytes);
+            src = s_rot_dma_buf;
+        } else {
+            ESP_LOGW(TAG, "rotated flush too big for DMA buf: %u > %u",
+                     (unsigned)bytes, (unsigned)LV_DISP_ROT_MAX_BUF);
+        }
+    }
+
     esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1,
-                              area->x2 + 1, area->y2 + 1, color_map);
+                              area->x2 + 1, area->y2 + 1, src);
 
     /* lv_disp_flush_is_last(): query whether this flush is the last chunk of
      * the current frame. It only reads the rendering state, so calling it
@@ -232,6 +264,15 @@ esp_err_t lvgl_port_init(void)
     /* buf2 may be NULL -> single buffering (still valid for LVGL). */
     lv_disp_draw_buf_init(&s_disp_buf, buf1, buf2, pixels);
 
+    /* 预先申请内部 DMA 中转缓冲，供 90°/270° 软件旋转时使用。 */
+    if (s_rot_dma_buf == NULL) {
+        s_rot_dma_buf = heap_caps_malloc(LV_DISP_ROT_MAX_BUF,
+                                         MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (s_rot_dma_buf == NULL) {
+            ESP_LOGW(TAG, "no internal DMA RAM for 90/270 rotation buffer");
+        }
+    }
+
     lv_disp_drv_init(&s_disp_drv);
     s_disp_drv.hor_res = SPD2010_LCD_WIDTH;      /* 水平分辨率 */
     s_disp_drv.ver_res = SPD2010_LCD_HEIGHT;     /* 垂直分辨率 */
@@ -239,6 +280,8 @@ esp_err_t lvgl_port_init(void)
     s_disp_drv.rounder_cb = rounder_cb;          /* 对齐绘制区域(SPD2010 要求 4 像素对齐) */
     s_disp_drv.draw_buf = &s_disp_buf;           /* LVGL 的绘制缓冲 */
     s_disp_drv.user_data = panel;                /* 把面板句柄透传给 flush_cb */
+    s_disp_drv.sw_rotate = 1;                    /* 启用 LVGL 软件旋转（同步旋转触摸坐标） */
+    s_disp_drv.rotated = LV_DISP_ROT_NONE;
     s_disp = lv_disp_drv_register(&s_disp_drv);  /* 注册显示驱动 */
 
     /* 注册触摸输入设备 */
@@ -270,6 +313,47 @@ esp_err_t lvgl_port_init(void)
 bool lvgl_port_is_ready(void)
 {
     return s_ready;
+}
+
+void lvgl_port_set_rotation(uint16_t deg)
+{
+    if (!s_ready || s_disp == NULL) {
+        return;
+    }
+
+    lv_disp_rot_t rot;
+    switch (deg) {
+    case 90:
+        rot = LV_DISP_ROT_90;
+        break;
+    case 180:
+        rot = LV_DISP_ROT_180;
+        break;
+    case 270:
+        rot = LV_DISP_ROT_270;
+        break;
+    default:
+        rot = LV_DISP_ROT_NONE;
+        break;
+    }
+
+    lvgl_port_lock();
+    if (lv_disp_get_rotation(s_disp) != rot) {
+        lv_disp_set_rotation(s_disp, rot);
+        ESP_LOGI(TAG, "display rotation set to %u deg", (unsigned)(rot * 90));
+    }
+    lvgl_port_unlock();
+}
+
+uint16_t lvgl_port_get_rotation(void)
+{
+    if (!s_ready || s_disp == NULL) {
+        return 0;
+    }
+    lvgl_port_lock();
+    uint16_t deg = (uint16_t)(lv_disp_get_rotation(s_disp) * 90);
+    lvgl_port_unlock();
+    return deg;
 }
 
 void lvgl_port_show_demo(void)

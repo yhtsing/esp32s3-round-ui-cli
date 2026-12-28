@@ -27,8 +27,34 @@
 #include "commands.h"
 #include "tca9554.h"
 #include "qmi8658.h"
+#include "lvgl_port.h"
 
 static const char *TAG = "imu";   /* 日志标签 */
+
+/* ------------------------------------------------------------------ */
+/* IMU 自动屏幕旋转（基于重力方向，带阈值 + 迟滞 + 防抖）                */
+/*                                                                    */
+/* 根据板子上 QMI8658 的实际安装方向，如果 0/180 或 90/270 与视觉方向    */
+/* 相反，只需调整下面四个分支返回的角度即可。                            */
+/* ------------------------------------------------------------------ */
+#define IMU_ROT_MAIN_THR_G     0.65f   /* 主轴重力分量阈值（g） */
+#define IMU_ROT_CROSS_THR_G    0.45f   /* 正交水平轴上限，过滤 45° 抖动 */
+#define IMU_ROT_HOLD_MS        400     /* 持续稳定多久后才切换方向（ms） */
+#define IMU_POLL_MS            20      /* 任务轮询周期（ms） */
+
+static int detect_screen_rotation(float ax, float ay)
+{
+    float abs_x = fabsf(ax);
+    float abs_y = fabsf(ay);
+
+    if (abs_y >= IMU_ROT_MAIN_THR_G && abs_x < IMU_ROT_CROSS_THR_G) {
+        return (ay < 0.0f) ? 90 : 270;
+    }
+    if (abs_x >= IMU_ROT_MAIN_THR_G && abs_y < IMU_ROT_CROSS_THR_G) {
+        return (ax < 0.0f) ? 180 : 0;
+    }
+    return -1;  /* 平放或处于斜角过渡区，保持当前方向不变 */
+}
 
 /* ------------------------------------------------------------------ */
 /* IMU 中断轮询任务                                                    */
@@ -74,6 +100,12 @@ void qmi8658_task(void *arg)
     bool sigmo_armed = true;         /* 是否允许触发（触发后需先静止重置） */
     uint32_t sigmo_dev_ms = 0;       /* 当前连续偏离 1g 的时长 */
     TickType_t last_sigmo_ms = 0;    /* 上次触发时间（全局冷却 2s） */
+
+    /* 自动屏幕旋转状态 */
+    int cur_rot = -1;                /* 当前已应用的角度（-1=未设置） */
+    int cand_rot = -1;               /* 候选角度 */
+    uint32_t cand_hold_ms = 0;       /* 候选角度已稳定持续时长 */
+
     TickType_t now_ticks = xTaskGetTickCount();
     (void)now_ticks;
 
@@ -166,10 +198,30 @@ void qmi8658_task(void *arg)
             } else {
                 sigmo_dev_ms = 0;
             }
+
+            /* ---- IMU 自动屏幕旋转 ---- */
+            if (lvgl_port_is_ready()) {
+                int target = detect_screen_rotation(last_ax, last_ay);
+                if (target < 0 || target == cur_rot) {
+                    cand_rot = -1;
+                    cand_hold_ms = 0;
+                } else if (target != cand_rot) {
+                    cand_rot = target;
+                    cand_hold_ms = IMU_POLL_MS;
+                } else {
+                    cand_hold_ms += IMU_POLL_MS;
+                    if (cand_hold_ms >= IMU_ROT_HOLD_MS) {
+                        lvgl_port_set_rotation((uint16_t)target);
+                        cur_rot = target;
+                        cand_rot = -1;
+                        cand_hold_ms = 0;
+                    }
+                }
+            }
         }
 
         last_s1 = s1;
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(IMU_POLL_MS));
     }
 }
 

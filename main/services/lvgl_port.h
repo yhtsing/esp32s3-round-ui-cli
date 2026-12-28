@@ -2,6 +2,7 @@
 
 #include "esp_err.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 /**
  * @brief LVGL 8.x port for the SPD2010 QSPI panel + touch.
@@ -41,6 +42,13 @@ esp_err_t lvgl_port_init(void);
 
 /** @brief Whether the LVGL port is initialized. */
 bool lvgl_port_is_ready(void);
+
+/** @brief Set display rotation in degrees (0 / 90 / 180 / 270).
+ *         Uses LVGL software rotation so touch coordinates rotate too. */
+void lvgl_port_set_rotation(uint16_t deg);
+
+/** @brief Get current display rotation in degrees (0 / 90 / 180 / 270). */
+uint16_t lvgl_port_get_rotation(void);
 
 /* -------------------------------------------------------------------------
  * LVGL is NOT thread-safe. Any code (e.g. a CLI command) that touches LVGL
