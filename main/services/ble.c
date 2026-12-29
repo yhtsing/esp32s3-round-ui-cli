@@ -464,9 +464,10 @@ static int custom_wr_access(uint16_t conn_handle, uint16_t attr_handle,
     if (os_mbuf_copydata(ctxt->om, 0, len, buf) != 0) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    /* 4 个字节拼回 32 位整数（低字节在前） */
+    /* 4 个字节拼回 32 位整数（低字节在前），并同步到读特征方便手机回环验证 */
     s_custom_write = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
                      ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+    s_custom_value = s_custom_write;
     ESP_LOGI(TAG, "custom write: 0x%08lx", (unsigned long)s_custom_write);
     return 0;
 }
@@ -803,6 +804,40 @@ static int prov_status_access(uint16_t conn_handle, uint16_t attr_handle,
     return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
+/* 标准描述符 UUID 0x2901 = Characteristic User Description（特征可读名称）
+ * 手机 BLE 调试工具（nRF Connect / LightBlue 等）连接后会看到该描述符，
+ * 读取即可直接看到每个特征的中文/英文用途说明。 */
+static const ble_uuid16_t cud_dsc_uuid = BLE_UUID16_INIT(0x2901);
+
+static int chr_user_desc_access(uint16_t conn_handle, uint16_t attr_handle,
+                                struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_DSC) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    const char *desc = (const char *)arg;
+    if (desc == NULL) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    int rc = os_mbuf_append(ctxt->om, desc, (uint16_t)strlen(desc));
+    return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+/* 简写宏：为某个特征挂一个只读的 0x2901 User Description 描述符 */
+#define CHR_USER_DESC(text) \
+    (struct ble_gatt_dsc_def[]) { \
+        { \
+            .uuid = &cud_dsc_uuid.u, \
+            .att_flags = BLE_ATT_F_READ, \
+            .access_cb = chr_user_desc_access, \
+            .arg = (void *)(text), \
+        }, \
+        { 0 }, \
+    }
+
 /* ===========================================================================
  * 第二部分：GATT 服务表（仅描述"提供哪些服务/特征"，是声明式的蓝图）
  * ---------------------------------------------------------------------------
@@ -821,6 +856,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE |
                          BLE_GATT_CHR_F_WRITE_NO_RSP,
                 .val_handle = &cts_chr_val_handle,
+                .descriptors = CHR_USER_DESC("RTC Time (YYYY-MM-DD HH:MM:SS)"),
             },
             { 0 },
         },
@@ -835,6 +871,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
                 .access_cb = hr_chr_access,                   /* 手机读/写时调用的回调 */
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY, /* 可读 + 可主动通知 */
                 .val_handle = &hr_chr_val_handle,             /* 注册时协议栈把句柄回写到这里 */
+                .descriptors = CHR_USER_DESC("Heart Rate (bpm)"),
             },
             { 0 },   /* 特征数组结束标记 */
         },
@@ -849,12 +886,14 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
                 .access_cb = custom_rd_access,
                 .flags = BLE_GATT_CHR_F_READ,    /* 仅可读 */
                 .val_handle = &custom_rd_handle,
+                .descriptors = CHR_USER_DESC("Custom Read (uint32)"),
             },
             {
                 .uuid = &custom_wr_uuid.u,       /* 写特征 */
                 .access_cb = custom_wr_access,
                 .flags = BLE_GATT_CHR_F_WRITE,   /* 仅可写 */
                 .val_handle = &custom_wr_handle,
+                .descriptors = CHR_USER_DESC("Custom Write (uint32)"),
             },
             { 0 },
         },
@@ -868,23 +907,27 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
                 .uuid = &prov_ssid_uuid.u,       /* SSID（读/写） */
                 .access_cb = prov_ssid_access,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+                .descriptors = CHR_USER_DESC("WiFi SSID"),
             },
             {
                 .uuid = &prov_pwd_uuid.u,        /* 密码（只写，不可读） */
                 .access_cb = prov_pwd_access,
                 .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+                .descriptors = CHR_USER_DESC("WiFi Password"),
             },
             {
                 .uuid = &prov_ctrl_uuid.u,       /* 控制命令（读=帮助，写=命令） */
                 .access_cb = prov_ctrl_access,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE |
                          BLE_GATT_CHR_F_WRITE_NO_RSP,
+                .descriptors = CHR_USER_DESC("WiFi Control (connect|disconnect|clear|status)"),
             },
             {
                 .uuid = &prov_status_uuid.u,     /* 状态（读/通知） */
                 .access_cb = prov_status_access,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
                 .val_handle = &prov_status_handle,
+                .descriptors = CHR_USER_DESC("WiFi Status"),
             },
             { 0 },
         },
