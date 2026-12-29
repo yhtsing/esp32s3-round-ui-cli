@@ -39,6 +39,15 @@ const char *weather_code_desc(int code);
 /** @brief 拷贝最新天气快照（任意任务上下文可调用）。 */
 bool weather_get_snapshot(weather_snapshot_t *out);
 
+/** @brief 天气数据更新回调类型（成功刷新快照或清除地点时触发）。 */
+typedef void (*weather_update_cb_t)(void);
+
+/**
+ * @brief 注册天气更新回调（在 weather 任务/CLI 任务上下文调用，回调内
+ *        如需访问 LVGL 必须自行加 lvgl_port_lock()）。传 NULL 取消回调。
+ */
+void weather_set_update_callback(weather_update_cb_t cb);
+
 /** @brief 常驻循环（由 weather_task 调用，不返回）：
  *         加载 NVS 保存的地点，然后按周期/事件刷新天气。 */
 void weather_service_run(void);

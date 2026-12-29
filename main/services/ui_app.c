@@ -481,9 +481,11 @@ static void tile_change_cb(lv_event_t *e)
 /* ------------------------------------------------------------------ */
 
 /*
- * 天气显示：数据层后台自行刷新（联网后 30 分钟一次），这里只负责把快照
- * 画到 label 上。按要求 UI 每 30 分钟读一次快照，且只有文本内容变化时才
- * 真正调用 lv_label_set_text()，避免无谓重绘（本屏对撕裂较敏感）。
+ * 天气显示：数据层后台自行刷新（联网后 30 分钟一次），UI 定时器每 30 分钟
+ * 读一次快照作为兜底；weather now / weather loc / weather off 等命令完成后
+ * 数据层会通过 weather_set_update_callback() 主动回调，立刻刷新一次标签。
+ * 只有文本内容变化时才真正调用 lv_label_set_text()，避免无谓重绘（本屏对
+ * 撕裂较敏感）。
  */
 static void weather_timer_cb(lv_timer_t *timer)
 {
@@ -512,6 +514,21 @@ static void weather_timer_cb(lv_timer_t *timer)
     strncpy(last, buf, sizeof(last) - 1);
     last[sizeof(last) - 1] = '\0';
     lv_label_set_text(s_weather_label, buf);
+}
+
+/*
+ * 天气数据更新回调：由 weather 服务在成功刷新快照（weather now / 定时刷新 /
+ * weather loc 选定后）或 weather off 清除地点时调用，运行在 weather 任务或
+ * CLI 任务上下文。这里取 LVGL 锁后复用 weather_timer_cb() 立刻重画一次标签。
+ */
+static void ui_weather_update_cb(void)
+{
+    if (!s_built) {
+        return;   /* UI 还没建好，等下次定时器/回调再刷 */
+    }
+    lvgl_port_lock();
+    weather_timer_cb(NULL);
+    lvgl_port_unlock();
 }
 
 /* ------------------------------------------------------------------ */
@@ -965,7 +982,8 @@ void ui_app_show(void)
 
     /* 定时器（都在 LVGL 任务里回调）：
      *   时钟 1s、IMU 500ms、电池 30s、播放状态 400ms；
-     *   天气 30 分钟（数据由后台按需刷新，UI 读快照，内容变化才刷新）。 */
+     *   天气 30 分钟兜底轮询；weather 命令/后台刷新成功后会走
+     *   ui_weather_update_cb() 主动刷新，不必等定时器。 */
     lv_timer_create(clock_timer_cb, 1000, NULL);
     lv_timer_create(imu_timer_cb, 500, NULL);
     lv_timer_create(weather_timer_cb, 30 * 60 * 1000, NULL);
@@ -978,6 +996,8 @@ void ui_app_show(void)
     battery_timer_cb(NULL);
 
     s_built = true;
+    /* 注册天气更新回调：数据层成功刷新天气 / 清除地点后主动刷新此标签 */
+    weather_set_update_callback(ui_weather_update_cb);
     lvgl_port_unlock();
 
     ESP_LOGI(TAG, "UI pages ready: usb-mode / clock+imu / music / photos");

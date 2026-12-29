@@ -80,6 +80,7 @@ static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static weather_snapshot_t s_snap;         /* 最新天气快照 */
 
 static EventGroupHandle_t s_evt;          /* 定时器/触发事件 */
+static weather_update_cb_t s_update_cb;   /* 快照更新/清除后的通知回调（UI 注册） */
 
 /* CLI 递交的地点查找请求：HTTP/TLS 全部移交天气任务执行
  * （REPL 任务栈只有 8KB，不足以安全地跑一次 mbedtls 握手）。 */
@@ -109,6 +110,33 @@ static void url_encode(const char *src, char *dst, size_t dst_size)
         }
     }
     dst[d] = '\0';
+}
+
+/* ------------------------------------------------------------------ */
+/* 内存辅助                                                            */
+/* ------------------------------------------------------------------ */
+
+/* 8KB 响应缓冲优先放 PSRAM，其次才用内部 RAM：
+ * 内部 RAM 还要留给 DMA / LVGL / WiFi / BLE，以及 TLS 握手栈；不要把 8KB
+ * 大块缓冲钉死在内部堆里（否则会加剧碎片，导致 mbedtls_ssl_setup 分配失败）。 */
+static char *weather_buf_alloc(void)
+{
+    char *buf = heap_caps_malloc(HTTP_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = heap_caps_malloc(HTTP_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    return buf;
+}
+
+/* 打印当前内部 RAM / PSRAM 的空闲与最大连续块，便于定位 TLS/HTTP 失败原因 */
+static void weather_log_heap(const char *what)
+{
+    ESP_LOGW(TAG, "%s: heap int free=%u largest=%u | psram free=%u largest=%u",
+             what,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
 }
 
 /* ------------------------------------------------------------------ */
@@ -242,11 +270,28 @@ const char *weather_code_desc(int code)
 /* ------------------------------------------------------------------ */
 /* 快照                                                                */
 /* ------------------------------------------------------------------ */
+/* 通知已注册的回调（在完成数据写入并释放自旋锁之后调用，避免持锁回调） */
+static void weather_notify_updated(void)
+{
+    weather_update_cb_t cb = s_update_cb;
+    if (cb != NULL) {
+        cb();
+    }
+}
+
+void weather_set_update_callback(weather_update_cb_t cb)
+{
+    s_update_cb = cb;
+}
+
 static void snap_publish(const weather_snapshot_t *s)
 {
     portENTER_CRITICAL(&s_mux);
     s_snap = *s;
     portEXIT_CRITICAL(&s_mux);
+
+    /* 数据已更新：主动通知 UI 刷新一次（weather now / 定时刷新 / 地点选定） */
+    weather_notify_updated();
 }
 
 bool weather_get_snapshot(weather_snapshot_t *out)
@@ -270,15 +315,17 @@ static void fetch_now(void)
     char url[256];
     snprintf(url, sizeof(url), FORECAST_URL_FMT, s_lat, s_lon);
 
-    char *buf = heap_caps_malloc(HTTP_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    char *buf = weather_buf_alloc();
     weather_snapshot_t snap = { .valid = false };
     if (buf == NULL) {
         ESP_LOGW(TAG, "out of mem for http buffer");
+        weather_log_heap("fetch_now buf alloc failed");
         return;
     }
 
     if (!http_get_json(url, buf, HTTP_BUF_SIZE)) {
-        ESP_LOGW(TAG, "http request failed (network down?)");
+        ESP_LOGW(TAG, "http request failed (network down / TLS alloc failed?)");
+        weather_log_heap("fetch_now http failed");
         free(buf);
         return;
     }
@@ -407,9 +454,10 @@ static void loc_lookup_internal(const char *query, int pick)
     char eq[192];
     url_encode(query, eq, sizeof(eq));
 
-    char *buf = heap_caps_malloc(HTTP_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    char *buf = weather_buf_alloc();
     if (buf == NULL) {
         printf("weather: out of mem\r\n");
+        weather_log_heap("loc_lookup buf alloc failed");
         return;
     }
 
@@ -417,6 +465,7 @@ static void loc_lookup_internal(const char *query, int pick)
     snprintf(url, sizeof(url), GEO_URL_FMT, eq);
     if (!http_get_json(url, buf, HTTP_BUF_SIZE)) {
         printf("weather: request failed (connect WiFi first: 'wifi sta <ssid> <pwd>')\r\n");
+        weather_log_heap("loc_lookup http failed");
         free(buf);
         return;
     }
@@ -489,6 +538,9 @@ void weather_clear(void)
         nvs_close(h);
     }
     printf("weather: location cleared\r\n");
+
+    /* 快照已清空：通知 UI 立刻恢复占位显示 */
+    weather_notify_updated();
 }
 
 void weather_trigger_refresh(void)

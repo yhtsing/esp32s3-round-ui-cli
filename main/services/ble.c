@@ -127,7 +127,7 @@ static char s_prov_ssid[33];                 /* 手机写进来的 SSID（空串
 static char s_prov_pwd[65];                  /* 手机写进来的密码（不打印日志） */
 static bool s_prov_pwd_set;                  /* 是否已经收到过密码（允许空密码） */
 static volatile bool s_prov_busy;            /* 正在连接中（一次只允许一个配网请求） */
-static char s_prov_last[96] = "idle";        /* 未连上时的最近状态/错误说明 */
+static char s_prov_last[256] = "idle";       /* 未连上时的最近状态/错误说明（含 SSID/原因文本） */
 static char s_prov_req_ssid[33];             /* 交给配网任务的 SSID 副本 */
 static char s_prov_req_pwd[65];              /* 交给配网任务的密码副本 */
 static uint16_t s_status_conn_handle = BLE_HS_CONN_HANDLE_NONE; /* 订阅状态的手机 */
@@ -478,20 +478,52 @@ static int custom_wr_access(uint16_t conn_handle, uint16_t attr_handle,
  *   1. 手机写 SSID 特征（UTF-8 字符串，1..32 字节）
  *   2. 手机写 PWD 特征（UTF-8 字符串，0..64 字节；开放网络写空）
  *   3. 两者都收到后自动开始连接（也可写 CTRL "connect" 手动触发）
- *   4. 手机读 STATUS 特征（或订阅通知）查看结果：
+ *   4. 手机读 STATUS 特征（或订阅通知）查看结果（状态文本实时来自 WiFi 状态机）：
  *        "connecting ssid=..." / "connected ssid=... ip=..." /
- *        "failed ..." / "timeout ..." / "disconnected"
+ *        "backoff ssid=... attempt=N next=Ns reason=R (...)" /
+ *        "auth_failed ssid=... reason=R (...)" / "timeout ..." / "disconnected"
  * 连接动作放在独立的临时任务里执行，避免在 BLE 协议栈回调里阻塞。
  * =========================================================================== */
 
 /* 生成当前配网状态文本（读 STATUS 特征和通知都用它） */
 static void prov_build_status(char *out, size_t out_len)
 {
-    if (wifi_is_connected()) {
+    wifi_status_t st;
+    wifi_get_status(&st);
+
+    switch (st.state) {
+    case WIFI_STATE_CONNECTED:
         /* 已连上：状态从 WiFi 服务实时读取，SSID/IP 都是最新值 */
-        snprintf(out, out_len, "connected ssid=%s ip=%s",
-                 wifi_get_ssid(), wifi_get_ip());
-    } else if (s_prov_busy) {
+        snprintf(out, out_len, "connected ssid=%s ip=%s", st.ssid, st.ip);
+        return;
+    case WIFI_STATE_CONNECTING:
+        snprintf(out, out_len, "connecting ssid=%s", st.ssid);
+        return;
+    case WIFI_STATE_BACKOFF:
+        /* 信号类/普通断线：后台按指数退避自动重试中 */
+        snprintf(out, out_len,
+                 "backoff ssid=%s attempt=%u next=%us reason=%d (%s)",
+                 st.ssid, (unsigned)st.attempts,
+                 (unsigned)((st.next_retry_ms + 999) / 1000),
+                 st.last_reason, wifi_reason_text(st.last_reason));
+        return;
+    case WIFI_STATE_AUTH_FAILED:
+        /* 明确的认证失败累计 3 次：自动重连已暂停，需要换密码/重新配网 */
+        snprintf(out, out_len, "auth_failed ssid=%s reason=%d (%s)",
+                 st.ssid, st.last_reason, wifi_reason_text(st.last_reason));
+        return;
+    case WIFI_STATE_OFF:
+        if (!s_prov_busy) {
+            snprintf(out, out_len, "%s",
+                     s_prov_last[0] != '\0' ? s_prov_last : "disconnected");
+            return;
+        }
+        break;
+    default:   /* WIFI_STATE_IDLE 等 */
+        break;
+    }
+
+    if (s_prov_busy) {
         snprintf(out, out_len, "connecting ssid=%s", s_prov_req_ssid);
     } else {
         snprintf(out, out_len, "%s", s_prov_last);
@@ -530,21 +562,36 @@ static void prov_connect_task(void *arg)
     ESP_LOGI(TAG, "wifi prov: connecting to \"%s\"", s_prov_req_ssid);
     prov_notify_status();
 
-    /* 最多等 20 秒看连接结果（成功 / 重试用完失败 / 超时） */
+    /* 最多等 20 秒看连接结果：
+     *   ESP_OK      拿到 IP
+     *   ESP_FAIL    明确的认证失败累计 3 次，自动重连已暂停（auth_failed）
+     *   ESP_ERR_TIMEOUT 信号类/普通失败仍在后台按退避重试（backoff） */
     esp_err_t res = wifi_wait_connected(20000);
+    wifi_status_t st;
+    wifi_get_status(&st);
     if (res == ESP_OK) {
         /* 连上后的状态由 prov_build_status() 实时拼出 "connected ssid=.. ip=.."；
          * 这里把"未连接时的默认状态"设回 disconnected，方便以后掉线时显示 */
         snprintf(s_prov_last, sizeof(s_prov_last), "disconnected");
         ESP_LOGI(TAG, "wifi prov: connected, ip=%s", wifi_get_ip());
     } else if (res == ESP_FAIL) {
+        /* 用 %.32s / %.48s 明确限制各字段最大长度，避免 -Wformat-truncation 误判 */
         snprintf(s_prov_last, sizeof(s_prov_last),
-                 "failed ssid=%s (wrong password or AP unreachable)",
-                 s_prov_req_ssid);
+                 "failed ssid=%.32s reason=%d (%.48s)",
+                 st.ssid[0] != '\0' ? st.ssid : s_prov_req_ssid,
+                 st.last_reason, wifi_reason_text(st.last_reason));
+        ESP_LOGW(TAG, "wifi prov: %s", s_prov_last);
+    } else if (st.state == WIFI_STATE_BACKOFF) {
+        snprintf(s_prov_last, sizeof(s_prov_last),
+                 "timeout ssid=%.32s attempt=%u next=%us reason=%d (%.48s)",
+                 st.ssid[0] != '\0' ? st.ssid : s_prov_req_ssid,
+                 (unsigned)st.attempts,
+                 (unsigned)((st.next_retry_ms + 999) / 1000),
+                 st.last_reason, wifi_reason_text(st.last_reason));
         ESP_LOGW(TAG, "wifi prov: %s", s_prov_last);
     } else {
-        snprintf(s_prov_last, sizeof(s_prov_last), "timeout ssid=%s",
-                 s_prov_req_ssid);
+        snprintf(s_prov_last, sizeof(s_prov_last), "timeout ssid=%.32s",
+                 st.ssid[0] != '\0' ? st.ssid : s_prov_req_ssid);
         ESP_LOGW(TAG, "wifi prov: %s", s_prov_last);
     }
     s_prov_busy = false;
@@ -750,7 +797,7 @@ static int prov_status_access(uint16_t conn_handle, uint16_t attr_handle,
     if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    char status[128];
+    char status[192];
     prov_build_status(status, sizeof(status));
     int rc = os_mbuf_append(ctxt->om, status, (uint16_t)strlen(status));
     return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;

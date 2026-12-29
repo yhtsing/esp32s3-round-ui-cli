@@ -143,15 +143,28 @@ idf.py -p COM15 flash monitor   # 请将 COM15 替换为实际串口号
 3. 在 **Password** 特征写入 WiFi 密码（选 UTF-8 文本格式）。
    - SSID 和密码**都写完后会自动开始连接**（先写哪个都行），并保存到 NVS，下次开机自动连接。
    - 开放网络：写 SSID 后向 **Control** 写 `connect`。
-4. 读 **Status**（或先点 Notify 订阅）查看进度/结果：
+4. 读 **Status**（或先点 Notify 订阅）查看进度/结果（状态文本实时来自 WiFi 状态机）：
    - `connected ssid=<名称> ip=<IP>`：连接成功（同时触发 SNTP 对时与天气刷新）
    - `connecting ssid=<名称>`：正在连接
-   - `failed ssid=<名称> (wrong password or AP unreachable)`：密码错误或路由器不可达（已重试 5 次）
-   - `timeout ssid=<名称>`：等待 20 秒仍未连上
+   - `backoff ssid=<名称> attempt=N next=<秒>s reason=<码> (<说明>)`：本次失败，正在按指数退避等待第 N 次重试（仍在后台自动重试）
+   - `auth_failed ssid=<名称> reason=<码> (<说明>)`：明确的认证失败累计 3 次，自动重连已暂停，需更换密码/加密方式后重新写入凭据
    - `disconnected` / `credentials cleared` / `error: SSID not set` 等
-5. 其他 Control 命令：`disconnect` 断开当前连接；`clear` 清除 NVS 里保存的凭据；`status` 触发一次状态通知。
+5. 其他 Control 命令：`disconnect` 断开当前连接并关闭自动重连；`clear` 清除 NVS 里保存的凭据并停止重连；`status` 触发一次状态通知。
 
 > 说明：密码最长 64 字节，若手机默认 MTU 较小（如 23），客户端需使用长写（Long Write / Prepare Write，nRF Connect 会自动处理）或先协商更大 MTU。
+
+---
+
+## WiFi 自动重连策略
+
+由常驻任务 `wifi_task` 中的 `wifi_reconnect_loop()` 驱动（状态机：`CONNECTING` / `CONNECTED` / `BACKOFF` / `AUTH_FAILED` / `OFF` / `IDLE`）：
+
+- **信号类 / 普通断线**（找不到 AP、信标超时、关联失败、握手超时、被踢/漫游等）：按指数退避无限重试，间隔 `1 → 2 → 4 → 8 → 16 → 32 → 64 → 128 → 256 → 512 → 600 → 600 ...` 秒（封顶 **10 分钟**）。
+- **明确的认证失败**（`WIFI_REASON_AUTH_FAIL=202`、`802_1X_AUTH_FAILED=23`、`CIPHER_SUITE_REJECTED=24`、`NO_AP_FOUND_W_COMPATIBLE_SECURITY=210`、`BAD_CIPHER_OR_AKM=29`、`AKMP_INVALID=20`）：同样按退避重试，但累计 **3 次**后进入 `AUTH_FAILED` 暂停自动重连，避免反复认证被 AP 拉黑；更换凭据（`wifi sta` / BLE 配网）或手动 `wifi sta` 立即重新开始。
+- **稳定判定**：拿到 IP 后连续稳定 **10 秒**才清零退避次数与认证失败计数，避免“连上即掉线”导致快速重连循环。
+- **主动断开**：`wifi off` / BLE Control `disconnect` 进入 `OFF` 并取消自动重连，直到下次 `wifi sta` / BLE `connect`；不会删除 NVS 中保存的凭据。
+- **连接超时保护**：单次 `esp_wifi_connect()` 超过 20 秒无任何结果时强制断开并按一次失败进入退避。
+- **原因可观测**：`wifi status` 输出当前状态、SSID、IP、退避重试次数/剩余时间、最近一次断开原因码及文字说明；BLE Status 特征同步显示 `backoff` / `auth_failed` 及原因。
 
 ---
 
